@@ -17,28 +17,92 @@
       <div id="connection-status" class="connection-status">Подключение…</div>
     </header>
 
-    <section id="login-panel" class="panel login-panel">
+    <section id="auth-panel" class="panel login-panel">
       <div class="eyebrow">Локальная многопользовательская игра</div>
-      <h1>Войдите в лобби</h1>
-      <p class="muted">Укажите имя, под которым вас увидят остальные игроки.</p>
-      <form id="login-form" class="login-form">
-        <label for="nickname">Никнейм</label>
-        <input id="nickname" name="nickname" maxlength="24" autocomplete="nickname" required>
-        <details class="host-key-details">
-          <summary>Я ведущий по секретному ключу</summary>
-          <label for="host-key">Ключ ведущего</label>
-          <input id="host-key" name="host-key" type="password" autocomplete="off">
-        </details>
-        <button class="button button-primary" type="submit">Войти в лобби</button>
-      </form>
+      <div id="auth-login">
+        <h1>Вход в аккаунт</h1>
+        <p class="muted">Войдите, чтобы сохранить профиль, статистику и паки.</p>
+        <form id="login-form" class="login-form">
+          <label for="login-email">Электронная почта</label>
+          <input id="login-email" type="email" autocomplete="email" required>
+          <label for="login-password">Пароль</label>
+          <input id="login-password" type="password" minlength="8" maxlength="128" autocomplete="current-password" required>
+          <button class="button button-primary" type="submit">Войти</button>
+        </form>
+        <button id="show-register" class="text-button" type="button">Создать аккаунт</button>
+      </div>
+
+      <div id="auth-register" class="hidden">
+        <h1>Регистрация</h1>
+        <p class="muted">Отправим код подтверждения на указанную почту.</p>
+        <form id="register-form" class="login-form">
+          <label for="register-nickname">Никнейм (уникальный)</label>
+          <input id="register-nickname" maxlength="24" autocomplete="nickname" required>
+          <label for="register-email">Электронная почта</label>
+          <input id="register-email" type="email" autocomplete="email" required>
+          <label for="register-password">Пароль (не менее 8 символов)</label>
+          <input id="register-password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required>
+          <button class="button button-primary" type="submit">Отправить код</button>
+        </form>
+        <button id="show-login" class="text-button" type="button">У меня уже есть аккаунт</button>
+      </div>
+
+      <div id="auth-verification" class="hidden">
+        <h1>Подтвердите почту</h1>
+        <p class="muted">Введите шестизначный код из письма. Он действует 10 минут.</p>
+        <form id="verify-form" class="login-form">
+          <label for="verify-code">Код подтверждения</label>
+          <input id="verify-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
+          <button class="button button-primary" type="submit">Подтвердить и войти</button>
+        </form>
+        <button id="back-to-register" class="text-button" type="button">Назад к регистрации</button>
+      </div>
+      <p id="auth-error" class="auth-error hidden" role="alert"></p>
     </section>
 
     <div id="game-panel" class="game-panel hidden">
+      <section class="panel account-panel">
+        <div class="account-identity">
+          <div class="eyebrow">Аккаунт</div>
+          <h2 id="account-nickname">Игрок</h2>
+          <p id="account-email" class="muted"></p>
+        </div>
+        <button id="open-own-profile" class="button button-secondary" type="button">Мой профиль и статистика</button>
+        <button id="logout" class="button button-secondary" type="button">Выйти</button>
+      </section>
+
+      <div id="profile-modal" class="profile-modal hidden" role="dialog" aria-modal="true" aria-labelledby="profile-title">
+        <section class="panel profile-dialog">
+          <div class="section-heading">
+            <div>
+              <div class="eyebrow">Профиль игрока</div>
+              <h2 id="profile-title">Профиль</h2>
+            </div>
+            <button id="close-profile" class="button button-secondary" type="button">Закрыть</button>
+          </div>
+          <h3 id="profile-nickname" class="profile-nickname"></h3>
+          <p id="profile-description" class="profile-description"></p>
+          <div id="profile-description-editor" class="profile-editor hidden">
+            <label for="profile-description-input">Описание профиля (до 500 символов)</label>
+            <textarea id="profile-description-input" maxlength="500" rows="4"></textarea>
+            <button id="save-profile" class="button button-primary" type="button">Сохранить описание</button>
+          </div>
+          <div class="stats-grid profile-stats">
+            <div><strong id="stat-games">0</strong><span>Игр</span></div>
+            <div><strong id="stat-expelled">0</strong><span>Изгнаний</span></div>
+            <div><strong id="stat-revealed">0</strong><span>Открыто карт</span></div>
+            <div><strong id="stat-actions">0</strong><span>Действий</span></div>
+            <div><strong id="stat-votes">0</strong><span>Голосов</span></div>
+          </div>
+        </section>
+      </div>
+
       <section class="world-grid" aria-label="Информация о мире">
         <article class="panel world-card catastrophe-card">
           <div class="eyebrow">Сценарий</div>
           <h2>Катаклизм</h2>
           <p id="catastrophe" class="world-value muted">Ожидание начала игры</p>
+          <p id="catastrophe-description" class="catastrophe-description hidden"></p>
         </article>
         <article class="panel world-card">
           <div class="eyebrow">Укрытие</div>
@@ -50,22 +114,129 @@
           <h2>Предметы и помещения</h2>
           <ul id="bunker-items" class="world-list"><li class="muted">Появятся после старта</li></ul>
         </article>
+        <article class="panel world-card">
+          <div class="eyebrow">Провизия</div>
+          <h2>Запасы еды</h2>
+          <p id="bunker-food" class="world-value muted">Появится после старта</p>
+        </article>
+      </section>
+
+      <section class="panel world-status">
+        <div><span class="eyebrow">Пак партии</span><strong id="selected-pack-name">Базовый пак</strong></div>
+        <div><span class="eyebrow">Места в бункере</span><strong id="seat-count">До начала партии</strong></div>
+        <div><span class="eyebrow">Таймер</span><strong id="timer-display">Не запущен</strong></div>
+        <div><span class="eyebrow">Последний бросок</span><strong id="dice-result">—</strong></div>
       </section>
 
       <section id="host-panel" class="panel host-panel hidden">
-        <div>
-          <div class="eyebrow">Управление партией</div>
-          <h2>Панель ведущего</h2>
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">Управление партией</div>
+            <h2>Панель ведущего</h2>
+          </div>
+          <span class="status-badge">Ведущий</span>
         </div>
         <div class="host-actions">
-          <button id="start-game" class="button button-primary">Начать игру</button>
-          <button id="start-voting" class="button button-secondary">Начать голосование</button>
-          <button id="finish-voting" class="button button-secondary">Завершить голосование</button>
-          <button id="reset-game" class="button button-danger">Сбросить игру</button>
+          <button id="start-game" class="button button-primary" type="button">Начать игру</button>
+          <button id="start-voting" class="button button-secondary" type="button">Начать голосование</button>
+          <button id="finish-voting" class="button button-secondary" type="button">Завершить голосование</button>
+          <button id="reset-game" class="button button-danger" type="button">Сбросить игру</button>
         </div>
+
+        <details class="admin-section" open>
+          <summary>Пак партии</summary>
+          <div class="pack-controls">
+            <label for="pack-select">Выбрать базовый или свой пак</label>
+            <div class="inline-controls">
+              <select id="pack-select"><option value="base">Базовый пак</option></select>
+              <button id="new-pack" class="button button-secondary" type="button">Создать пак</button>
+            </div>
+          </div>
+          <div id="pack-editor" class="pack-editor hidden">
+            <label for="pack-name">Название пака</label>
+            <input id="pack-name" maxlength="50">
+            <label for="pack-json">Содержимое пака в формате JSON</label>
+            <textarea id="pack-json" rows="12" spellcheck="false"></textarea>
+            <div class="host-actions">
+              <button id="save-pack" class="button button-primary" type="button">Сохранить пак</button>
+              <button id="delete-pack" class="button button-danger" type="button">Удалить пак</button>
+              <button id="close-pack-editor" class="button button-secondary" type="button">Закрыть</button>
+            </div>
+          </div>
+        </details>
+
+        <details class="admin-section">
+          <summary>Таймер и кубики</summary>
+          <div class="admin-grid">
+            <div class="admin-tool">
+              <label for="timer-seconds">Таймер, секунд</label>
+              <div class="inline-controls">
+                <input id="timer-seconds" type="number" min="1" max="86400" value="60">
+                <button id="start-timer" class="button button-primary" type="button">Запустить</button>
+                <button id="stop-timer" class="button button-secondary" type="button">Остановить</button>
+              </div>
+            </div>
+            <div class="admin-tool">
+              <span class="control-label">Бросить кубик</span>
+              <div class="inline-controls">
+                <button id="roll-d6" class="button button-secondary" type="button">D6</button>
+                <button id="roll-d20" class="button button-secondary" type="button">D20</button>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="admin-section">
+          <summary>Характеристики игроков</summary>
+          <div class="admin-grid">
+            <div class="admin-tool">
+              <label for="admin-player">Игрок</label>
+              <select id="admin-player"></select>
+            </div>
+            <div class="admin-tool">
+              <label for="admin-category">Характеристика для замены</label>
+              <select id="admin-category">
+                <option value="profession">Профессия</option>
+                <option value="health">Здоровье</option>
+                <option value="biology">Биология</option>
+                <option value="body_build">Телосложение</option>
+                <option value="hobby">Хобби</option>
+                <option value="phobia">Фобия</option>
+                <option value="human_trait">Человеческая черта</option>
+                <option value="baggage_hands">Багаж в руках</option>
+                <option value="baggage_large">Крупный инвентарь</option>
+                <option value="fact">Факт</option>
+              </select>
+            </div>
+          </div>
+          <button id="change-card" class="button button-secondary" type="button">Заменить случайной картой из пака</button>
+          <div class="admin-grid add-card-controls">
+            <div class="admin-tool">
+              <label for="extra-label">Название новой характеристики</label>
+              <input id="extra-label" maxlength="60">
+            </div>
+            <div class="admin-tool">
+              <label for="extra-value">Значение</label>
+              <input id="extra-value" maxlength="500">
+            </div>
+          </div>
+          <button id="add-card" class="button button-secondary" type="button">Добавить характеристику игроку</button>
+        </details>
       </section>
 
-      <section id="my-cards-panel" class="panel hidden">
+      <section class="panel events-panel">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">Случайные события</div>
+            <h2>События партии</h2>
+          </div>
+          <span id="event-seat-status" class="muted"></span>
+        </div>
+        <div id="occupants-list" class="occupants-list"></div>
+        <ul id="event-log" class="event-log"><li class="muted">Событий пока нет.</li></ul>
+      </section>
+
+      <section id="my-cards-panel" class="panel">
         <div class="section-heading">
           <div>
             <div class="eyebrow">Личная информация</div>
