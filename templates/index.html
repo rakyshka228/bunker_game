@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <title>Бункер — игра по сети</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <main class="page-shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Бункер — главная">
+        <span class="brand-mark">Б</span>
+        <span>Бункер<span class="brand-subtitle">Игра по сети</span></span>
+      </a>
+      <div id="connection-status" class="connection-status">Подключение…</div>
+    </header>
+
+    <section id="login-panel" class="panel login-panel">
+      <div class="eyebrow">Локальная многопользовательская игра</div>
+      <h1>Войдите в лобби</h1>
+      <p class="muted">Укажите имя, под которым вас увидят остальные игроки.</p>
+      <form id="login-form" class="login-form">
+        <label for="nickname">Никнейм</label>
+        <input id="nickname" name="nickname" maxlength="24" autocomplete="nickname" required>
+        <details class="host-key-details">
+          <summary>Я ведущий по секретному ключу</summary>
+          <label for="host-key">Ключ ведущего</label>
+          <input id="host-key" name="host-key" type="password" autocomplete="off">
+        </details>
+        <button class="button button-primary" type="submit">Войти в лобби</button>
+      </form>
+    </section>
+
+    <div id="game-panel" class="game-panel hidden">
+      <section class="world-grid" aria-label="Информация о мире">
+        <article class="panel world-card catastrophe-card">
+          <div class="eyebrow">Сценарий</div>
+          <h2>Катаклизм</h2>
+          <p id="catastrophe" class="world-value muted">Ожидание начала игры</p>
+        </article>
+        <article class="panel world-card">
+          <div class="eyebrow">Укрытие</div>
+          <h2>Характеристики бункера</h2>
+          <ul id="bunker-features" class="world-list"><li class="muted">Появятся после старта</li></ul>
+        </article>
+        <article class="panel world-card">
+          <div class="eyebrow">Внутри</div>
+          <h2>Предметы и помещения</h2>
+          <ul id="bunker-items" class="world-list"><li class="muted">Появятся после старта</li></ul>
+        </article>
+      </section>
+
+      <section id="host-panel" class="panel host-panel hidden">
+        <div>
+          <div class="eyebrow">Управление партией</div>
+          <h2>Панель ведущего</h2>
+        </div>
+        <div class="host-actions">
+          <button id="start-game" class="button button-primary">Начать игру</button>
+          <button id="start-voting" class="button button-secondary">Начать голосование</button>
+          <button id="finish-voting" class="button button-secondary">Завершить голосование</button>
+          <button id="reset-game" class="button button-danger">Сбросить игру</button>
+        </div>
+      </section>
+
+      <section id="my-cards-panel" class="panel hidden">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">Личная информация</div>
+            <h2>Мои карты</h2>
+          </div>
+          <span id="my-status" class="status-badge">В игре</span>
+        </div>
+        <p id="my-cards-hint" class="muted">Карты будут выданы после начала игры.</p>
+        <div id="my-cards" class="my-cards-grid"></div>
+      </section>
+
+      <section class="panel players-panel">
+        <div class="section-heading">
+          <div>
+            <div class="eyebrow">Общий стол</div>
+            <h2>Игроки <span id="player-count" class="count-badge">0</span></h2>
+          </div>
+          <div id="voting-status" class="voting-status muted"></div>
+        </div>
+        <div id="players-list" class="players-grid"></div>
+      </section>
+    </div>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </main>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js" crossorigin="anonymous"></script>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
