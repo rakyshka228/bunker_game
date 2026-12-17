@@ -127,7 +127,9 @@ function setTooltip(element, description) {
     element.removeAttribute("title");
     return;
   }
-  element.dataset.tooltip = description;
+  element.dataset.tooltip = description
+    .replace(/\r\n?/g, "\n")
+    .replace(/\\r\\n|\\n|\\r/g, "\n");
   element.classList.add("tooltip-trigger");
   element.tabIndex = 0;
   configureTooltipPlacement(element);

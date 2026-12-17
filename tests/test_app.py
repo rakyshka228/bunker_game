@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -336,6 +337,24 @@ class BunkerAppTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             app.capacity_for(16)
 
+    def test_at_most_one_occupant_event_can_trigger(self):
+        events = [
+            {"name": "Незнакомец", "chance": 100, "type": "occupant", "seats": 1},
+            {"name": "Бездомный", "chance": 100, "type": "occupant", "seats": 1},
+            {"name": "Торговец", "chance": 100, "type": "occupant", "seats": 2},
+        ]
+        with patch.object(app.secrets, "randbelow", return_value=0):
+            app.capacity_and_events({"events": events}, 3)
+        self.assertEqual(len(app.game["occupants"]), 1)
+
+        no_occupant_events = [
+            {"name": "Никого нет", "chance": 0, "type": "occupant", "seats": 1},
+            {"name": "Местное событие", "chance": 0, "type": "occupant", "seats": 1},
+        ]
+        with patch.object(app.secrets, "randbelow", return_value=99):
+            app.capacity_and_events({"events": no_occupant_events}, 3)
+        self.assertEqual(app.game["occupants"], [])
+
     def test_base_json_examples_match_game_schema(self):
         pack = app.load_base_pack()
         self.assertTrue(pack["catastrophes"])
@@ -372,7 +391,10 @@ class BunkerAppTests(unittest.TestCase):
         cards["profession"]["is_revealed"] = True
         revealed = app.public_cards({"cards": cards})
         profession = next(card for card in revealed if card["key"] == "profession")
-        self.assertEqual(profession["description"], pack["professions"][0]["description"])
+        self.assertIn(
+            profession["description"],
+            {item["description"] for item in pack["professions"]},
+        )
 
     def test_biology_card_formats_fields_and_randomizes_age_per_player(self):
         biology = {"gender": "Мужчина", "features": "Хорошее зрение"}
@@ -388,6 +410,62 @@ class BunkerAppTests(unittest.TestCase):
             second,
             "Пол: Мужчина — Возраст: 7 — Особенности: Хорошее зрение",
         )
+
+    def test_profession_and_hobby_use_distinct_weighted_levels(self):
+        with patch.object(app.random, "choices", return_value=["Стажёр"]) as choices:
+            self.assertEqual(app.generate_skill_level(13, "profession"), "Стажёр")
+        choices.assert_called_once_with(
+            ("Стажёр", "Любитель"),
+            weights=(60, 40),
+            k=1,
+        )
+
+        with patch.object(app.random, "choices", return_value=["Гуру"]) as choices:
+            self.assertEqual(app.generate_skill_level(9, "hobby"), "Гуру")
+        choices.assert_called_once_with(
+            ("Новичок", "Любитель", "Опытный", "Эксперт", "Гуру"),
+            weights=(25, 35, 25, 10, 5),
+            k=1,
+        )
+
+    def test_min_age_filters_biology_and_generic_category_cards(self):
+        biology = [
+            {"text": "Детская характеристика", "min_age": 0},
+            {"name": "Взрослая характеристика", "min_age": 18},
+        ]
+        with patch.object(app.secrets, "choice", side_effect=lambda values: values[0]):
+            biology_card = app.player_card_content(
+                "biology",
+                biology,
+                9,
+                "biology.json",
+            )
+            fact_card = app.player_card_content(
+                "fact",
+                [
+                    {"name": "Доступно детям", "min_age": 0},
+                    {"name": "Только взрослым", "min_age": 18},
+                ],
+                9,
+                "facts.json",
+            )
+
+        self.assertIn("Детская характеристика", biology_card["value"])
+        self.assertIn("Возраст: 9", biology_card["value"])
+        self.assertNotIn("min_age", biology_card["value"])
+        self.assertEqual(fact_card["value"], "Доступно детям")
+
+    def test_health_cards_add_severity_only_to_diseases(self):
+        illness = {"name": "Астма", "description": "Требуется ингалятор."}
+        healthy = {"name": "Идеальное здоровье"}
+        with patch.object(app.secrets, "choice", return_value="Критическая"):
+            illness_card = app.card_content(illness, "health")
+            healthy_card = app.card_content(healthy, "health")
+
+        self.assertIn("Степень болезни: Критическая", illness_card["value"])
+        self.assertNotIn("Степень болезни", healthy_card["value"])
+        self.assertNotIn("severity", illness)
+        self.assertNotIn("severity", healthy)
 
     def test_body_build_randomizes_height_by_age(self):
         with patch.object(app.secrets, "randbelow", side_effect=[0, 72]):
@@ -418,6 +496,15 @@ class BunkerAppTests(unittest.TestCase):
         for filename in app.PACK_FILES.values():
             with self.subTest(filename=filename):
                 self.assertIsInstance(app.load_json_list(filename), list)
+
+    def test_json_description_newlines_are_preserved(self):
+        card = json.loads(
+            r'{"name":"Пример","description":"Первая строка\nВторая строка"}'
+        )
+        self.assertEqual(
+            app.card_content(card)["description"],
+            "Первая строка\nВторая строка",
+        )
 
     def test_base_pack_starts_a_game(self):
         host, _ = self.register("BaseHost", "base-host@example.test")
