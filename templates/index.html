@@ -116,8 +116,8 @@
         </article>
         <article class="panel world-card">
           <div class="eyebrow">Провизия</div>
-          <h2>Запасы еды</h2>
-          <p id="bunker-food" class="world-value muted">Появится после старта</p>
+          <h2>Запасы</h2>
+          <div id="bunker-food" class="world-value muted">Появится после старта</div>
         </article>
       </section>
 
@@ -194,7 +194,7 @@
               <select id="admin-player"></select>
             </div>
             <div class="admin-tool">
-              <label for="admin-category">Характеристика для замены</label>
+              <label for="admin-category">Характеристика для добавления</label>
               <select id="admin-category">
                 <option value="profession">Профессия</option>
                 <option value="health">Здоровье</option>
@@ -209,18 +209,54 @@
               </select>
             </div>
           </div>
-          <button id="change-card" class="button button-secondary" type="button">Заменить случайной картой из пака</button>
           <div class="admin-grid add-card-controls">
             <div class="admin-tool">
-              <label for="extra-label">Название новой характеристики</label>
-              <input id="extra-label" maxlength="60">
+              <label for="admin-add-mode">Режим добавления</label>
+              <select id="admin-add-mode">
+                <option value="random">Добавить случайный</option>
+                <option value="manual">Вписать вручную</option>
+              </select>
             </div>
             <div class="admin-tool">
-              <label for="extra-value">Значение</label>
-              <input id="extra-value" maxlength="500">
+              <label for="admin-add-value">Текст вручную</label>
+              <input id="admin-add-value" maxlength="500" placeholder="Используется в ручном режиме">
             </div>
           </div>
-          <button id="add-card" class="button button-secondary" type="button">Добавить характеристику игроку</button>
+          <button id="change-card" class="button button-secondary" type="button">Добавить элемент к характеристике</button>
+        </details>
+
+        <details class="admin-section">
+          <summary>Передача / кража элемента</summary>
+          <div class="admin-grid">
+            <div class="admin-tool">
+              <label for="transfer-source">Игрок-источник</label>
+              <select id="transfer-source"></select>
+            </div>
+            <div class="admin-tool">
+              <label for="transfer-target">Игрок-получатель</label>
+              <select id="transfer-target"></select>
+            </div>
+            <div class="admin-tool">
+              <label for="transfer-category">Категория элемента</label>
+              <select id="transfer-category">
+                <option value="profession">Профессия</option>
+                <option value="health">Здоровье</option>
+                <option value="biology">Биология</option>
+                <option value="body_build">Телосложение</option>
+                <option value="hobby">Хобби</option>
+                <option value="phobia">Фобия</option>
+                <option value="human_trait">Человеческая черта</option>
+                <option value="baggage_hands">Багаж в руках</option>
+                <option value="baggage_large">Крупный инвентарь</option>
+                <option value="fact">Факт</option>
+              </select>
+            </div>
+            <div class="admin-tool">
+              <label for="transfer-index">Номер элемента</label>
+              <input id="transfer-index" type="number" min="0" value="0">
+            </div>
+          </div>
+          <button id="transfer-card" class="button button-danger" type="button">Передать / украсть элемент</button>
         </details>
       </section>
 
@@ -233,6 +269,7 @@
           <span id="event-seat-status" class="muted"></span>
         </div>
         <div id="occupants-list" class="occupants-list"></div>
+        <div id="active-problems" class="occupants-list"></div>
         <ul id="event-log" class="event-log"><li class="muted">Событий пока нет.</li></ul>
       </section>
 
@@ -252,7 +289,19 @@
         <div class="section-heading">
           <div>
             <div class="eyebrow">Общий стол</div>
-            <h2>Игроки <span id="player-count" class="count-badge">0</span></h2>
+            <h2 class="players-heading">
+              Игроки <span id="player-count" class="count-badge">0</span>
+              <span id="skill-scale-help" class="help-badge" tabindex="0" role="img" aria-label="Справочник стажа">
+                (!)
+                <span class="skill-tooltip" role="tooltip">
+                  <div><strong>Новичок / Стажёр:</strong> от 3 месяцев до 1 года</div>
+                  <div><strong>Любитель:</strong> от 1 до 3 лет</div>
+                  <div><strong>Опытный:</strong> от 3 до 5 лет</div>
+                  <div><strong>Эксперт:</strong> от 5 до 10 лет</div>
+                  <div><strong>Мастер / Гуру:</strong> более 10 лет</div>
+                </span>
+              </span>
+            </h2>
           </div>
           <div id="voting-status" class="voting-status muted"></div>
         </div>

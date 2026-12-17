@@ -79,25 +79,33 @@ textarea { resize: vertical; font: 12px/1.55 Consolas, "Courier New", monospace;
 .tooltip-trigger { position: relative; }
 .tooltip-trigger:hover::after, .tooltip-trigger:focus-visible::after, .tooltip-trigger:active::after {
   position: absolute;
-  z-index: 20;
-  left: 50%;
+  z-index: 1000;
+  left: 0;
+  right: auto;
   bottom: calc(100% + 8px);
   width: max-content;
-  max-width: min(420px, 90vw);
-  padding: 11px 13px;
+  max-width: 340px;
+  padding: 10px 14px;
   border: 1px solid #40556e;
   border-radius: 8px;
   color: var(--text);
   background: #101927;
-  box-shadow: 0 8px 24px #0008;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
   content: attr(data-tooltip);
   font-size: 14px;
   font-weight: 400;
-  line-height: 1.55;
+  line-height: 1.45;
   text-align: left;
-  white-space: normal;
-  transform: translateX(-50%);
+  white-space: pre-line;
+  transform: none;
   pointer-events: none;
+}
+.tooltip-trigger.tooltip-align-right:hover::after,
+.tooltip-trigger.tooltip-align-right:focus-visible::after,
+.tooltip-trigger.tooltip-align-right:active::after {
+  left: auto;
+  right: 0;
+  transform: none;
 }
 .tooltip-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .game-panel { display: grid; gap: 20px; }
@@ -111,6 +119,55 @@ textarea { resize: vertical; font: 12px/1.55 Consolas, "Courier New", monospace;
 .world-value { margin-bottom: 0; line-height: 1.65; }
 .world-list { display: grid; gap: 9px; margin: 0; padding-left: 18px; color: #d7e1ec; font-size: 14px; line-height: 1.5; }
 .world-list li::marker { color: var(--accent); }
+.bunker-feature { display: grid; gap: 5px; list-style: none; }
+.bunker-feature-name { font-size: 17px; color: #f1f5f9; }
+.bunker-feature-description { color: #b8c5d6; line-height: 1.55; }
+#bunker-food { display: grid; gap: 6px; }
+.players-heading { display: flex; align-items: center; gap: 8px; }
+.help-badge {
+  display: inline-grid;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  border: 1px solid #8ca1b8;
+  border-radius: 50%;
+  color: #dce8f5;
+  font-size: 12px;
+  line-height: 1;
+  cursor: help;
+}
+.help-badge { position: relative; }
+.help-badge .skill-tooltip {
+  position: absolute;
+  z-index: 1000;
+  left: 0;
+  bottom: calc(100% + 8px);
+  display: none;
+  width: max-content;
+  max-width: 340px;
+  padding: 10px 14px;
+  border: 1px solid #40556e;
+  border-radius: 8px;
+  color: var(--text);
+  background: #101927;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.45;
+  text-align: left;
+  white-space: pre-line;
+  transform: none;
+  pointer-events: none;
+}
+.help-badge .skill-tooltip div + div { margin-top: 2px; }
+.help-badge:hover .skill-tooltip,
+.help-badge:focus-visible .skill-tooltip,
+.help-badge:active .skill-tooltip { display: block; }
+.help-badge.tooltip-align-right .skill-tooltip {
+  left: auto;
+  right: 0;
+  transform: none;
+}
 .host-panel, .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 18px; }
 .host-panel { display: grid; grid-template-columns: 1fr; }
 .account-panel { display: grid; grid-template-columns: minmax(140px, 1fr) 3fr auto; align-items: center; gap: 24px; }

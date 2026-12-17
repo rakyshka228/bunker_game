@@ -219,9 +219,22 @@ class BunkerAppTests(unittest.TestCase):
         )
 
         player_id = player_auth["account"]["id"]
+        player.emit("reveal_card", {"key": "human_trait"})
+        player.get_received()
+        host_private_state = next(
+            event["args"][0]
+            for event in start_events
+            if event["name"] == "private_state"
+        )
+        redraw_card = next(
+            card
+            for card in host_private_state["cards"]
+            if card["key"].startswith("action_card_")
+            and card.get("effect", {}).get("category") == "human_trait"
+        )
         host.emit(
             "use_action_card",
-            {"card_key": "action_card_1", "target_id": player_id},
+            {"card_key": redraw_card["key"], "target_id": player_id},
         )
         player_events = player.get_received()
         changed_state = next(
@@ -255,7 +268,11 @@ class BunkerAppTests(unittest.TestCase):
             if card["key"] == "body_build"
         )
         self.assertTrue(body_card["is_revealed"])
-        self.assertRegex(body_card["value"], r"^Рост: \d+ см — Вес: \d+ кг$")
+        self.assertRegex(
+            body_card["value"],
+            r"Рост:\s*\d+\s*см",
+            body_card["value"],
+        )
 
         host.get_received()
         host.emit("admin_roll_dice", {"sides": 20})
@@ -326,15 +343,27 @@ class BunkerAppTests(unittest.TestCase):
         self.assertTrue(pack["bunker_items"])
         self.assertTrue(pack["bunker_food"])
         self.assertTrue(pack["human_traits"])
-        self.assertEqual(len(pack["baggage"]), 2)
+        hands = app.baggage_items(pack, "hands")
+        large = app.baggage_items(pack, "large")
+        self.assertGreaterEqual(len(hands), 1)
+        self.assertGreaterEqual(len(large), 1)
         cards = app.make_player_cards(pack)
-        self.assertEqual(cards["baggage_hands"]["value"], "Фонарик")
-        self.assertEqual(cards["baggage_hands"]["description"], "Компактный фонарик с запасным комплектом батареек.")
-        self.assertEqual(cards["baggage_large"]["value"], "Ящик инструментов")
-        self.assertEqual(cards["baggage_large"]["description"], "Тяжелый набор инструментов для ремонта.")
-        self.assertEqual(
-            {cards[key]["effect"]["type"] for key in app.ACTION_CARD_KEYS},
-            {"redraw", "swap"},
+        self.assertIn(cards["baggage_hands"]["value"], {item["name"] for item in hands})
+        self.assertIn(
+            cards["baggage_hands"]["description"],
+            {item["description"] for item in hands},
+        )
+        self.assertIn(cards["baggage_large"]["value"], {item["name"] for item in large})
+        self.assertIn(
+            cards["baggage_large"]["description"],
+            {item["description"] for item in large},
+        )
+        self.assertTrue(
+            all(
+                cards[key]["effect"] is None
+                or isinstance(cards[key]["effect"].get("type"), str)
+                for key in app.ACTION_CARD_KEYS
+            )
         )
         self.assertTrue(all(cards[key]["description"] for key in app.ACTION_CARD_KEYS))
 
@@ -346,10 +375,10 @@ class BunkerAppTests(unittest.TestCase):
         self.assertEqual(profession["description"], pack["professions"][0]["description"])
 
     def test_biology_card_formats_fields_and_randomizes_age_per_player(self):
-        pack = app.load_base_pack()
-        with patch.object(app.secrets, "randbelow", side_effect=[0, 0, 0, 1, 0, 0]):
-            first = app.make_player_cards(pack)["biology"]["value"]
-            second = app.make_player_cards(pack)["biology"]["value"]
+        biology = {"gender": "Мужчина", "features": "Хорошее зрение"}
+        with patch.object(app.secrets, "randbelow", side_effect=[0, 1]):
+            first = app.card_content(biology, "biology")["value"]
+            second = app.card_content(biology, "biology")["value"]
 
         self.assertEqual(
             first,
@@ -360,18 +389,30 @@ class BunkerAppTests(unittest.TestCase):
             "Пол: Мужчина — Возраст: 7 — Особенности: Хорошее зрение",
         )
 
-    def test_body_build_randomizes_height_and_weight(self):
+    def test_body_build_randomizes_height_by_age(self):
+        with patch.object(app.secrets, "randbelow", side_effect=[0, 72]):
+            child_height = app.generate_height(6)
+        with patch.object(app.secrets, "randbelow", side_effect=[72]):
+            adult_height = app.generate_height(17)
+        self.assertEqual(child_height, 110)
+        self.assertEqual(adult_height, 212)
+
+    def test_world_survival_and_food_periods_are_randomized(self):
         pack = app.load_base_pack()
         with patch.object(
             app.secrets,
             "randbelow",
-            side_effect=[0, 0, 0, 62, 90, 110],
+            side_effect=[5, 11, 363, 0, 0, 0],
         ):
-            shortest = app.make_player_cards(pack)["body_build"]["value"]
-            tallest = app.make_player_cards(pack)["body_build"]["value"]
+            longest_catastrophe = app.generate_world_card(
+                pack["catastrophes"], "catastrophes.json", "duration"
+            )
+            shortest_food = app.generate_world_card(
+                pack["bunker_food"], "bunker_food.json", "food"
+            )
 
-        self.assertEqual(shortest, "Рост: 120 см — Вес: 40 кг")
-        self.assertEqual(tallest, "Рост: 210 см — Вес: 150 кг")
+        self.assertIn("Прожить в бункере: 5 лет 11 месяцев 364 дня", longest_catastrophe["value"])
+        self.assertIn("Запас еды: 1 день", shortest_food["value"])
 
     def test_all_data_files_are_valid_json(self):
         for filename in app.PACK_FILES.values():
@@ -388,8 +429,14 @@ class BunkerAppTests(unittest.TestCase):
             for event in events
             if event["name"] == "game_state" and event["args"][0]["started"]
         )
-        self.assertIn("Прожить в бункере: 180 дней", state["world"]["catastrophe"]["value"])
-        self.assertIn("Запас еды: 90 дней", state["world"]["food"]["value"])
+        self.assertRegex(
+            state["world"]["catastrophe"]["value"],
+            r"Прожить в бункере:",
+        )
+        self.assertRegex(
+            state["world"]["food"]["value"],
+            r"Запас еды:",
+        )
         self.assertFalse(any(event["name"] == "game_error" for event in events))
 
     def test_profiles_are_editable_and_public_without_private_fields(self):

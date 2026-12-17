@@ -3,6 +3,7 @@ import hmac
 import json
 import math
 import os
+import random
 import re
 import secrets
 import smtplib
@@ -30,14 +31,20 @@ BIOLOGY_AGE_MIN = 6
 BIOLOGY_AGE_MAX = 100
 BODY_HEIGHT_MIN = 120
 BODY_HEIGHT_MAX = 210
-BODY_WEIGHT_MIN = 40
-BODY_WEIGHT_MAX = 150
+DURATION_YEARS_MIN = 0
+DURATION_YEARS_MAX = 5
+DURATION_MONTHS_MIN = 0
+DURATION_MONTHS_MAX = 11
+DURATION_DAYS_MIN = 1
+DURATION_DAYS_MAX = 364
 EMPTY_DATA_TEXT = "Данные не заполнены (проверьте {filename})"
 PACK_FILES = {
     "catastrophes": "catastrophes.json",
     "bunker_features": "bunker_features.json",
     "bunker_items": "bunker_items.json",
     "bunker_food": "bunker_food.json",
+    "bunker_problems": "bunker_problems.json",
+    "body_build": "body_build.json",
     "professions": "professions.json",
     "health": "health.json",
     "biology": "biology.json",
@@ -75,6 +82,7 @@ socket_users = {}
 game = {
     "started": False,
     "world": None,
+    "player_order": [],
     "voting": False,
     "eligible_voters": [],
     "votes": {},
@@ -84,6 +92,7 @@ game = {
     "pack_data": None,
     "capacity": 0,
     "occupants": [],
+    "active_problems": [],
     "event_log": [],
     "timer": None,
     "timer_version": 0,
@@ -143,8 +152,10 @@ def validate_pack_data(value):
             continue
         if not isinstance(effect, dict):
             raise ValueError("Эффект карты действия должен быть объектом.")
-        if effect.get("type") not in {"redraw", "swap"}:
-            raise ValueError("Тип эффекта карты должен быть redraw или swap.")
+        if effect.get("type") not in {"redraw", "swap", "steal", "force_reveal"}:
+            raise ValueError(
+                "Тип эффекта карты должен быть redraw, swap, steal или force_reveal."
+            )
         if effect.get("category") not in PLAYER_CATEGORIES:
             raise ValueError("У эффекта указана неизвестная характеристика.")
 
@@ -186,22 +197,84 @@ def get_pack_for_game():
     )
 
 
+def format_random_duration(years, months, extra_days):
+    def russian_unit(value, forms):
+        if value % 10 == 1 and value % 100 != 11:
+            return forms[0]
+        if 2 <= value % 10 <= 4 and not 12 <= value % 100 <= 14:
+            return forms[1]
+        return forms[2]
+
+    parts = []
+    if years:
+        parts.append("{} {}".format(years, russian_unit(years, ("год", "года", "лет"))))
+    if months:
+        parts.append("{} {}".format(months, russian_unit(months, ("месяц", "месяца", "месяцев"))))
+    if extra_days:
+        parts.append("{} {}".format(extra_days, russian_unit(extra_days, ("день", "дня", "дней"))))
+    return " ".join(parts) if parts else "0 дней"
+
+
+def generate_random_duration_fields(prefix):
+    return {
+        "{}_years".format(prefix): secrets.randbelow(
+            DURATION_YEARS_MAX - DURATION_YEARS_MIN + 1
+        ) + DURATION_YEARS_MIN,
+        "{}_months".format(prefix): secrets.randbelow(
+            DURATION_MONTHS_MAX - DURATION_MONTHS_MIN + 1
+        ) + DURATION_MONTHS_MIN,
+        "{}_extra_days".format(prefix): secrets.randbelow(
+            DURATION_DAYS_MAX - DURATION_DAYS_MIN + 1
+        ) + DURATION_DAYS_MIN,
+    }
+
+
+def generate_world_card(items, filename, prefix):
+    if not items:
+        return {
+            "value": EMPTY_DATA_TEXT.format(filename=filename),
+            "description": "",
+        }
+    value = dict(secrets.choice(items))
+    value.update(generate_random_duration_fields(prefix))
+    return card_content(value)
+
+
 def display_card(value):
     if isinstance(value, dict):
         title = value.get("name") or value.get("title")
         parts = []
         if title:
             parts.append(str(title))
+        if "duration_years" in value or "duration_months" in value or "duration_extra_days" in value:
+            duration = format_random_duration(
+                int(value.get("duration_years", 0)),
+                int(value.get("duration_months", 0)),
+                int(value.get("duration_extra_days", DURATION_DAYS_MIN)),
+            )
+            parts.append("Прожить в бункере: {}".format(duration))
+        if "food_years" in value or "food_months" in value or "food_extra_days" in value:
+            duration = format_random_duration(
+                int(value.get("food_years", 0)),
+                int(value.get("food_months", 0)),
+                int(value.get("food_extra_days", DURATION_DAYS_MIN)),
+            )
+            return "{}: {}".format(title or "Запас", duration)
         field_labels = {
             "gender": "Пол",
             "age": "Возраст",
             "experience": "Стаж",
             "features": "Особенности",
             "height_cm": "Рост",
-            "weight_kg": "Вес",
             "duration": "Прожить в бункере",
             "duration_days": "Прожить в бункере",
+            "duration_years": "Прожить в бункере",
+            "duration_months": "Прожить в бункере",
+            "duration_extra_days": "Прожить в бункере",
             "food_days": "Запас еды",
+            "food_years": "Запас еды",
+            "food_months": "Запас еды",
+            "food_extra_days": "Запас еды",
         }
         excluded = {
             "name",
@@ -212,6 +285,13 @@ def display_card(value):
             "type",
             "seats",
             "size",
+            "weight",
+            "duration_years",
+            "duration_months",
+            "duration_extra_days",
+            "food_years",
+            "food_months",
+            "food_extra_days",
         }
         ordered_fields = [
             (index, key, item)
@@ -237,8 +317,6 @@ def display_card(value):
                 formatted_item = "{} дней".format(item)
             elif key == "height_cm":
                 formatted_item = "{} см".format(item)
-            elif key == "weight_kg":
-                formatted_item = "{} кг".format(item)
             else:
                 formatted_item = (
                     item
@@ -257,10 +335,8 @@ def display_card(value):
 def card_content(value, category=None):
     if category == "biology" and isinstance(value, dict):
         value = dict(value)
-        value["age"] = (
-            secrets.randbelow(BIOLOGY_AGE_MAX - BIOLOGY_AGE_MIN + 1)
-            + BIOLOGY_AGE_MIN
-        )
+        if "age" not in value:
+            value["age"] = generate_age()
     description = value.get("description", "") if isinstance(value, dict) else ""
     return {
         "value": display_card(value),
@@ -268,15 +344,41 @@ def card_content(value, category=None):
     }
 
 
-def generate_body_build():
-    return card_content(
-        {
-            "height_cm": secrets.randbelow(BODY_HEIGHT_MAX - BODY_HEIGHT_MIN + 1)
-            + BODY_HEIGHT_MIN,
-            "weight_kg": secrets.randbelow(BODY_WEIGHT_MAX - BODY_WEIGHT_MIN + 1)
-            + BODY_WEIGHT_MIN,
-        }
-    )
+def generate_age():
+    return secrets.randbelow(BIOLOGY_AGE_MAX - BIOLOGY_AGE_MIN + 1) + BIOLOGY_AGE_MIN
+
+
+def generate_height(age):
+    if 6 <= age <= 9:
+        minimum, maximum = 110, 145
+    elif 10 <= age <= 13:
+        minimum, maximum = 130, 168
+    elif 14 <= age <= 16:
+        minimum, maximum = 150, 188
+    else:
+        minimum, maximum = 140, 212
+    return secrets.randbelow(maximum - minimum + 1) + minimum
+
+
+def generate_body_build(age, items=None):
+    value = {}
+    if items:
+        raw = secrets.choice(items)
+        if isinstance(raw, dict):
+            value = dict(raw)
+        elif isinstance(raw, str):
+            value = {"name": raw}
+    value["height_cm"] = generate_height(age)
+    return card_content(value)
+
+
+SKILL_LEVELS = ("Стажёр", "Любитель", "Опытный", "Эксперт", "Мастер")
+
+
+def generate_skill_level(age, profession=False):
+    if profession and age < 14:
+        return secrets.choice(("Стажёр", "Любитель"))
+    return secrets.choice(SKILL_LEVELS)
 
 
 def select_card(items, filename, category=None):
@@ -288,9 +390,7 @@ def select_card(items, filename, category=None):
 def select_group(items, filename):
     if not items:
         return [{"value": EMPTY_DATA_TEXT.format(filename=filename), "description": ""}]
-    count = secrets.randbelow(min(4, len(items)) - min(3, len(items)) + 1) + min(
-        3, len(items)
-    )
+    count = min(3, len(items))
     return [
         card_content(item)
         for item in secrets.SystemRandom().sample(items, count)
@@ -315,22 +415,29 @@ def baggage_items(pack, size):
 
 
 def make_character_card(key, label, content, effect=None):
-    return {
+    card = {
         "key": key,
         "label": label,
         "value": content["value"],
         "description": content["description"],
+        "values": [{"value": content["value"], "description": content["description"]}],
         "is_revealed": False,
         "used": False,
         "effect": effect,
     }
+    return card
 
 
 def make_player_cards(pack):
     cards = {}
+    age = generate_age()
     for key, (label, category) in PLAYER_CATEGORIES.items():
         if key == "body_build":
-            cards[key] = make_character_card(key, label, generate_body_build())
+            cards[key] = make_character_card(
+                key,
+                label,
+                generate_body_build(age, pack.get("body_build", [])),
+            )
             continue
         items = pack[category]
         filename = PACK_FILES[category]
@@ -340,22 +447,41 @@ def make_player_cards(pack):
         elif key == "baggage_large":
             items = baggage_items(pack, "large")
             filename = "baggage.json (size: large)"
-        value = select_card(items, filename, category)
+        if key == "biology" and items:
+            chosen = secrets.choice(items)
+            raw = dict(chosen) if isinstance(chosen, dict) else {"name": str(chosen)}
+            raw["age"] = age
+            value = card_content(raw, category)
+        elif key in {"profession", "hobby"}:
+            chosen = secrets.choice(items) if items else None
+            if chosen is not None:
+                if isinstance(chosen, dict):
+                    raw = dict(chosen)
+                else:
+                    raw = {"name": str(chosen)}
+                level = generate_skill_level(age, profession=(key == "profession"))
+                raw["name"] = "{} ({})".format(
+                    str(raw.get("name") or raw.get("title") or "Без названия"),
+                    level,
+                )
+                value = card_content(raw, category)
+            else:
+                value = {"value": EMPTY_DATA_TEXT.format(filename=filename), "description": ""}
+        else:
+            value = select_card(items, filename, category)
         cards[key] = make_character_card(key, label, value)
 
     deck = pack["action_cards"]
-    for key, effect_type in zip(ACTION_CARD_KEYS, ("redraw", "swap")):
-        options = [
-            card
-            for card in deck
-            if isinstance(card, dict)
-            and isinstance(card.get("effect"), dict)
-            and card["effect"].get("type") == effect_type
-        ]
-        if options:
-            raw_card = secrets.choice(options)
+    valid_cards = [card for card in deck if isinstance(card, dict)]
+    selected_cards = (
+        secrets.SystemRandom().sample(valid_cards, min(2, len(valid_cards)))
+        if valid_cards
+        else []
+    )
+    for key, raw_card in zip(ACTION_CARD_KEYS, selected_cards):
+        if raw_card:
             content = card_content(raw_card)
-            effect = raw_card["effect"]
+            effect = raw_card.get("effect") if isinstance(raw_card.get("effect"), dict) else None
         else:
             content = {
                 "value": EMPTY_DATA_TEXT.format(filename="action_cards.json"),
@@ -364,9 +490,7 @@ def make_player_cards(pack):
             effect = None
         cards[key] = {
             "key": key,
-            "label": "Карта действия — {}".format(
-                "изменение" if effect_type == "redraw" else "обмен"
-            ),
+            "label": "Карта действия",
             "value": content["value"],
             "description": content["description"],
             "is_revealed": False,
@@ -413,6 +537,19 @@ def occupied_seats():
     return sum(occupant["seats"] for occupant in game["occupants"])
 
 
+def ordered_account_ids():
+    ordered = []
+    seen = set()
+    for account_id in game["player_order"]:
+        if account_id in players and account_id not in seen:
+            ordered.append(account_id)
+            seen.add(account_id)
+    for account_id in players:
+        if account_id not in seen:
+            ordered.append(account_id)
+    return ordered
+
+
 def broadcast_state():
     public_state = {
         "started": game["started"],
@@ -428,6 +565,10 @@ def broadcast_state():
             {key: occupant[key] for key in ("id", "name", "description", "seats")}
             for occupant in game["occupants"]
         ],
+        "active_problems": [
+            {key: problem[key] for key in ("id", "name", "description")}
+            for problem in game["active_problems"]
+        ],
         "event_log": list(game["event_log"]),
         "timer_remaining": remaining_seconds(),
         "last_die": game["last_die"],
@@ -440,7 +581,8 @@ def broadcast_state():
                 "connected": player["connected"],
                 "cards": public_cards(player) if game["started"] else [],
             }
-            for account_id, player in players.items()
+            for account_id in ordered_account_ids()
+            for player in [players[account_id]]
         ],
     }
     socketio.emit("game_state", public_state, to=ROOM)
@@ -715,9 +857,10 @@ def make_verification_code(email, nickname, password_hash):
     return code
 
 
-def capacity_and_events(pack, player_count):
+def capacity_and_events(pack, player_count, problems=None):
     game["capacity"] = capacity_for(player_count)
     game["occupants"] = []
+    game["active_problems"] = []
     game["event_log"] = []
     for event in pack["events"]:
         if not isinstance(event, dict):
@@ -740,6 +883,32 @@ def capacity_and_events(pack, player_count):
                     "seats": seats,
                 }
             )
+    problems = problems or []
+    if problems:
+        for problem in problems:
+            problem_id = uuid.uuid4().hex
+            problem_name = problem["value"]
+            problem_description = problem.get("description", "")
+            game["active_problems"].append(
+                {
+                    "id": problem_id,
+                    "name": problem_name,
+                    "description": problem_description,
+                }
+            )
+            game["event_log"].append(
+                {
+                    "value": problem_name,
+                    "description": problem_description,
+                }
+            )
+    else:
+        game["event_log"].append(
+            {
+                "value": "Критичных проблем не обнаружено",
+                "description": "В бункере всё исправно.",
+            }
+        )
 
 
 def finish_voting():
@@ -1171,14 +1340,34 @@ def start_game():
             pack_id, pack_name, pack_data = get_pack_for_game()
             capacity_for(len(players))
             world = {
-                "catastrophe": select_card(
-                    pack_data["catastrophes"], "catastrophes.json"
+                "catastrophe": generate_world_card(
+                    pack_data["catastrophes"],
+                    "catastrophes.json",
+                    "duration",
                 ),
-                "features": select_group(
-                    pack_data["bunker_features"], "bunker_features.json"
-                ),
+                "features": [
+                    select_card(
+                        pack_data["bunker_features"],
+                        "bunker_features.json",
+                    )
+                ],
                 "items": select_group(pack_data["bunker_items"], "bunker_items.json"),
-                "food": select_card(pack_data["bunker_food"], "bunker_food.json"),
+                "food": generate_world_card(
+                    pack_data["bunker_food"],
+                    "bunker_food.json",
+                    "food",
+                ),
+                "problems": [
+                    card_content(problem)
+                    for problem in (
+                        secrets.SystemRandom().sample(
+                            pack_data["bunker_problems"],
+                            random.randint(0, min(3, len(pack_data["bunker_problems"]))),
+                        )
+                        if pack_data["bunker_problems"]
+                        else []
+                    )
+                ],
             }
             new_cards = {
                 account_id: make_player_cards(pack_data)
@@ -1189,6 +1378,8 @@ def start_game():
             send_error("Не удалось загрузить пак: {}".format(error))
             return
 
+        game["player_order"] = list(players)
+        secrets.SystemRandom().shuffle(game["player_order"])
         game["selected_pack_id"] = pack_id
         game["selected_pack_name"] = pack_name
         game["pack_data"] = pack_data
@@ -1204,7 +1395,7 @@ def start_game():
             player_state["cards"] = new_cards[account_id]
             player_state["extra_cards"] = {}
             player_state["eliminated"] = False
-        capacity_and_events(pack_data, len(players))
+        capacity_and_events(pack_data, len(players), world["problems"])
         for account_id in players:
             increment_stat(account_id, "games_played")
         broadcast_state()
@@ -1279,8 +1470,17 @@ def use_action_card(payload):
         send_error("У выбранного игрока нет такой характеристики.")
         return
     if effect["type"] == "redraw":
+        if not target_card["is_revealed"]:
+            send_error("Замена запрещена: характеристика цели ещё закрыта.")
+            return
         if category == "body_build":
-            content = generate_body_build()
+            age_card = target["cards"].get("biology")
+            match = re.search(r"Возраст:\s*(\d+)", age_card["value"]) if age_card else None
+            age = int(match.group(1)) if match else generate_age()
+            content = generate_body_build(
+                age,
+                game["pack_data"].get("body_build", []),
+            )
         else:
             source_category = PLAYER_CATEGORIES[category][1]
             items = game["pack_data"][source_category]
@@ -1294,21 +1494,70 @@ def use_action_card(payload):
             content = card_content(secrets.choice(items), category)
         target_card["value"] = content["value"]
         target_card["description"] = content["description"]
+        target_card["values"] = [{
+            "value": content["value"],
+            "description": content["description"],
+        }]
         target_card["is_revealed"] = True
     elif effect["type"] == "swap":
         own_card = player["cards"].get(category)
         if not own_card or player["account_id"] == target_id:
             send_error("Для обмена выберите другого игрока.")
             return
+        if not target_card["is_revealed"]:
+            send_error("Обмен запрещён: характеристика цели закрыта.")
+            return
+        if not own_card["is_revealed"]:
+            send_error("Обмен запрещён: ваша характеристика закрыта.")
+            return
         own_card["value"], target_card["value"] = target_card["value"], own_card["value"]
         own_card["description"], target_card["description"] = (
             target_card.get("description", ""),
             own_card.get("description", ""),
         )
+        own_card["values"], target_card["values"] = (
+            target_card.get("values", [{"value": target_card["value"], "description": target_card.get("description", "")}]),
+            own_card.get("values", [{"value": own_card["value"], "description": own_card.get("description", "")}]),
+        )
         own_card["is_revealed"], target_card["is_revealed"] = (
             target_card["is_revealed"],
             own_card["is_revealed"],
         )
+    elif effect["type"] == "steal":
+        own_card = player["cards"].get(category)
+        if not own_card or player["account_id"] == target_id:
+            send_error("Для кражи выберите другого игрока.")
+            return
+        if not target_card["is_revealed"]:
+            send_error("Кража запрещена: характеристика цели закрыта.")
+            return
+        stolen_value = {
+            "value": target_card["value"],
+            "description": target_card.get("description", ""),
+        }
+        own_values = own_card.get("values")
+        if not isinstance(own_values, list) or not own_values:
+            own_values = [{
+                "value": own_card["value"],
+                "description": own_card.get("description", ""),
+            }]
+        own_values.append(stolen_value)
+        own_card["values"] = own_values
+        own_card["value"] = " | ".join(str(item["value"]) for item in own_values)
+        own_card["description"] = " | ".join(
+            str(item["description"]) for item in own_values if item.get("description")
+        )
+        own_card["is_revealed"] = True
+        target_card["values"] = []
+        target_card["value"] = "Пусто"
+        target_card["description"] = ""
+        target_card["is_revealed"] = True
+    elif effect["type"] == "force_reveal":
+        if target_card["is_revealed"]:
+            send_error("Эта характеристика уже открыта.")
+            return
+        target_card["is_revealed"] = True
+        increment_stat(target["account_id"], "cards_revealed")
     else:
         send_error("Неизвестный эффект карты.")
         return
@@ -1397,6 +1646,7 @@ def reset_game():
             {
                 "started": False,
                 "world": None,
+                "player_order": [],
                 "voting": False,
                 "eligible_voters": [],
                 "votes": {},
@@ -1487,6 +1737,8 @@ def admin_change_card(payload):
         return
     target_id = payload.get("player_id")
     category = payload.get("category")
+    mode = payload.get("mode", "random")
+    manual_value = str(payload.get("manual_value", "")).strip()
     target = players.get(target_id) if isinstance(target_id, str) else None
     if (
         not game["started"]
@@ -1500,28 +1752,105 @@ def admin_change_card(payload):
     if not card:
         send_error("Эта характеристика недоступна.")
         return
-    if category == "body_build":
-        content = generate_body_build()
-    else:
-        source = PLAYER_CATEGORIES[category][1]
-        items = game["pack_data"][source]
-        if category == "baggage_hands":
-            items = baggage_items(game["pack_data"], "hands")
-        elif category == "baggage_large":
-            items = baggage_items(game["pack_data"], "large")
-        if not items:
-            send_error("В выбранном паке нет карточек этой характеристики.")
+    if mode == "manual":
+        if not manual_value:
+            send_error("Введите текст вручную.")
             return
-        content = card_content(secrets.choice(items), category)
-    card["value"] = content["value"]
-    card["description"] = content["description"]
+        content = {"value": manual_value, "description": ""}
+    else:
+        if category == "body_build":
+            age_card = target["cards"].get("biology")
+            match = re.search(r"Возраст:\s*(\d+)", age_card["value"]) if age_card else None
+            age = int(match.group(1)) if match else generate_age()
+            content = generate_body_build(age, game["pack_data"].get("body_build", []))
+        else:
+            source = PLAYER_CATEGORIES[category][1]
+            items = game["pack_data"][source]
+            if category == "baggage_hands":
+                items = baggage_items(game["pack_data"], "hands")
+            elif category == "baggage_large":
+                items = baggage_items(game["pack_data"], "large")
+            if not items:
+                send_error("В выбранном паке нет карточек этой характеристики.")
+                return
+            content = card_content(secrets.choice(items), category)
+
+    values = card.get("values")
+    if not isinstance(values, list):
+        values = [{"value": card["value"], "description": card.get("description", "")}]
+    values.append({"value": content["value"], "description": content["description"]})
+    card["values"] = values
+    card["value"] = " | ".join(str(item["value"]) for item in values)
+    card["description"] = " | ".join(
+        str(item["description"]) for item in values if item.get("description")
+    )
     card["is_revealed"] = True
     broadcast_state()
     socketio.emit(
         "game_message",
         {
-            "message": "Ведущий изменил характеристику «{}» игрока {}.".format(
+            "message": "Ведущий добавил элемент к характеристике «{}» игрока {}.".format(
                 card["label"], target["nickname"]
+            )
+        },
+        to=ROOM,
+    )
+
+
+@socketio.on("admin_transfer_card")
+@game_synchronized
+def admin_transfer_card(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    source = players.get(payload.get("source_id"))
+    target = players.get(payload.get("target_id"))
+    category = payload.get("category")
+    if not game["started"] or not source or not target or source is target:
+        send_error("Выберите двух разных игроков.")
+        return
+    if not isinstance(category, str) or category not in PLAYER_CATEGORIES:
+        send_error("Выберите существующую категорию.")
+        return
+    source_card = source["cards"].get(category)
+    target_card = target["cards"].get(category)
+    if not source_card or not target_card:
+        send_error("У одного из игроков эта характеристика недоступна.")
+        return
+    source_values = source_card.get("values")
+    if not isinstance(source_values, list) or not source_values:
+        source_values = [{
+            "value": source_card["value"],
+            "description": source_card.get("description", ""),
+        }]
+    try:
+        index = int(payload.get("element_index", 0))
+    except (TypeError, ValueError):
+        send_error("Номер элемента должен быть числом.")
+        return
+    if index < 0 or index >= len(source_values):
+        send_error("В источнике нет элемента с этим номером.")
+        return
+    transferred = source_values.pop(index)
+    target_values = target_card.get("values")
+    if not isinstance(target_values, list) or not target_values:
+        target_values = [{
+            "value": target_card["value"],
+            "description": target_card.get("description", ""),
+        }]
+    target_values.append(transferred)
+    for card, values in ((source_card, source_values), (target_card, target_values)):
+        card["values"] = values
+        card["value"] = " | ".join(str(item["value"]) for item in values) if values else "Пусто"
+        card["description"] = " | ".join(
+            str(item["description"]) for item in values if item.get("description")
+        )
+        card["is_revealed"] = True
+    broadcast_state()
+    socketio.emit(
+        "game_message",
+        {
+            "message": "Ведущий передал элемент «{}» от {} к {}.".format(
+                transferred["value"], source["nickname"], target["nickname"]
             )
         },
         to=ROOM,
@@ -1564,6 +1893,26 @@ def admin_add_card(payload):
         },
         to=ROOM,
     )
+
+
+@socketio.on("admin_resolve_problem")
+@game_synchronized
+def admin_resolve_problem(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    problem_id = payload.get("id")
+    problem = next(
+        (item for item in game["active_problems"] if item["id"] == problem_id),
+        None,
+    )
+    if not problem:
+        send_error("Такой активной проблемы нет.")
+        return
+    game["active_problems"].remove(problem)
+    message = "Ведущий устранил проблему: {}.".format(problem["name"])
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
+    socketio.emit("game_message", {"message": message}, to=ROOM)
 
 
 @socketio.on("admin_remove_occupant")

@@ -33,10 +33,12 @@ const emptyPack = {
   bunker_features: [],
   bunker_items: [],
   bunker_food: [],
+  bunker_problems: [],
   professions: [],
   health: [],
   biology: [],
   human_traits: [],
+  body_build: [],
   hobbies: [],
   phobias: [],
   baggage: [],
@@ -53,8 +55,8 @@ const tooltipText = {
   "pack-select": "Выберите базовый пак или один из паков, сохраненных в вашем аккаунте.",
   "pack-json": "Описывайте карточки по категориям. Формат и примеры указаны в README.",
   "timer-seconds": "Таймер принимает от 1 до 86400 секунд.",
-  "admin-category": "Сервер заменит эту характеристику случайной картой из пака.",
-  "change-card": "Замена раскрывается всем игрокам сразу.",
+  "admin-category": "Сервер добавит новый элемент к этой характеристике.",
+  "change-card": "Добавление раскрывается всем игрокам сразу.",
   "add-card": "Добавленная характеристика сразу видна всем участникам.",
   "roll-d6": "Шестигранный кубик: результат от 1 до 6.",
   "roll-d20": "Двадцатигранный кубик: результат от 1 до 20."
@@ -128,6 +130,17 @@ function setTooltip(element, description) {
   element.dataset.tooltip = description;
   element.classList.add("tooltip-trigger");
   element.tabIndex = 0;
+  configureTooltipPlacement(element);
+  element.addEventListener("mouseenter", () => configureTooltipPlacement(element));
+  element.addEventListener("focus", () => configureTooltipPlacement(element));
+}
+
+function configureTooltipPlacement(element) {
+  if (!element) return;
+  const rect = element.getBoundingClientRect();
+  const estimatedTooltipWidth = Math.min(340, window.innerWidth - 20);
+  const fitsRight = rect.left + estimatedTooltipWidth <= window.innerWidth - 10;
+  element.classList.toggle("tooltip-align-right", !fitsRight);
 }
 
 function formatTime(seconds) {
@@ -213,12 +226,31 @@ function renderWorld() {
     "hidden",
     !world || !world.catastrophe.description
   );
-  setTooltip(catastrophe, world ? world.catastrophe.description : "");
-  renderList("bunker-features", world && world.features, "Появятся после старта");
+  setTooltip(catastrophe, "");
+  const features = document.getElementById("bunker-features");
+  features.replaceChildren();
+  if (!world || !world.features || world.features.length === 0) {
+    addText(features, "li", "muted", "Появится после старта");
+  } else {
+    world.features.forEach((feature) => {
+      const item = addText(features, "li", "bunker-feature", "");
+      addText(item, "strong", "bunker-feature-name", feature.value);
+      if (feature.description) {
+        addText(item, "span", "bunker-feature-description", feature.description);
+      }
+    });
+  }
   renderList("bunker-items", world && world.items, "Появятся после старта");
   const food = document.getElementById("bunker-food");
-  food.textContent = world ? world.food.value : "Появится после старта";
-  setTooltip(food, world ? world.food.description : "");
+  food.replaceChildren();
+  if (!world) {
+    addText(food, "span", "muted", "Появится после старта");
+  } else {
+    addText(food, "strong", "bunker-feature-name", world.food.value);
+    if (world.food.description) {
+      addText(food, "span", "bunker-feature-description", world.food.description);
+    }
+  }
   document.getElementById("selected-pack-name").textContent = publicState
     ? publicState.selected_pack_name
     : "Базовый пак";
@@ -260,6 +292,21 @@ function renderEvents() {
       });
     }
   });
+  const problems = document.getElementById("active-problems");
+  problems.replaceChildren();
+  (publicState.active_problems || []).forEach((problem) => {
+    const item = addText(problems, "article", "occupant-card", "");
+    const content = addText(item, "div", "occupant-content", "");
+    const title = addText(content, "strong", "", problem.name);
+    setTooltip(title, problem.description);
+    if (own.isHost) {
+      const resolve = addText(item, "button", "button button-primary", "Починить / Решить");
+      resolve.type = "button";
+      resolve.addEventListener("click", () => {
+        socket.emit("admin_resolve_problem", { id: problem.id });
+      });
+    }
+  });
   renderList("event-log", publicState.event_log, "Событий пока нет.");
 }
 
@@ -269,12 +316,47 @@ function createActionTargetSelect(card) {
   select.setAttribute("aria-label", "Выберите игрока для карты действия");
   addOption(select, "", "Цель действия");
   if (!publicState) return select;
-  const isSwap = card.effect && card.effect.type === "swap";
+  const effectType = card.effect && card.effect.type;
+  const category = card.effect && card.effect.category;
   publicState.players.forEach((player) => {
-    if (player.eliminated || (isSwap && player.id === own.id)) return;
+    if (player.eliminated) return;
+    if (effectType === "swap" || effectType === "steal") {
+      if (player.id === own.id) return;
+    }
+    if (category) {
+      const targetCard = player.cards.find((item) => item.key === category);
+      if (!targetCard) return;
+      if (effectType === "redraw" || effectType === "swap" || effectType === "steal") {
+        if (!targetCard.is_revealed) return;
+      }
+      if (effectType === "force_reveal" && targetCard.is_revealed) return;
+    }
     addOption(select, player.id, player.nickname);
   });
   return select;
+}
+
+function heightTooltip(age, height) {
+  if (!Number.isFinite(height) || !Number.isFinite(age)) return "";
+  if (height < 150) return age >= 16 ? "Карлик" : "Низкий / Ребенок";
+  if (height <= 159) return "Полтораха";
+  if (height <= 179) return "Нормальный";
+  if (height <= 194) return "Высокий";
+  if (height <= 204) return "Гигант";
+  return "Аномалия";
+}
+
+function getCardAge(cards) {
+  const biology = cards.find((card) => card.key === "biology");
+  if (!biology) return null;
+  const match = String(biology.value).match(/Возраст:\s*(\d+)/);
+  return match ? Number(match[1]) : null;
+}
+
+function applyHeightTooltip(element, cards) {
+  const match = String(element.textContent).match(/Рост:\s*(\d+)\s*см/);
+  const age = getCardAge(cards);
+  if (match && age !== null) setTooltip(element, heightTooltip(age, Number(match[1])));
 }
 
 function renderMyCards() {
@@ -295,6 +377,7 @@ function renderMyCards() {
     addText(article, "div", "card-label", card.label);
     const value = addText(article, "div", "card-value", card.value);
     setTooltip(value, card.description);
+    applyHeightTooltip(value, own.cards);
     const actions = addText(article, "div", "card-actions", "");
     if (card.key.startsWith("action_card_")) {
       const target = createActionTargetSelect(card);
@@ -306,7 +389,11 @@ function renderMyCards() {
         card.used ? "Использована" : "Применить к игроку"
       );
       useButton.type = "button";
-      useButton.disabled = card.used || own.eliminated || !card.effect;
+      useButton.disabled =
+        card.used ||
+        own.eliminated ||
+        !card.effect ||
+        target.options.length <= 1;
       useButton.addEventListener("click", () => {
         if (!target.value) {
           showToast("Сначала выберите игрока для действия.", true);
@@ -342,6 +429,21 @@ function renderAdminPlayerSelect() {
   if ([...select.options].some((option) => option.value === previous)) {
     select.value = previous;
   }
+  ["transfer-source", "transfer-target"].forEach((id) => {
+    const transferSelect = document.getElementById(id);
+    const transferPrevious = transferSelect.value;
+    transferSelect.replaceChildren();
+    publicState.players.forEach((player) => {
+      addOption(
+        transferSelect,
+        player.id,
+        `${player.nickname}${player.eliminated ? " (изгнан)" : ""}`
+      );
+    });
+    if ([...transferSelect.options].some((option) => option.value === transferPrevious)) {
+      transferSelect.value = transferPrevious;
+    }
+  });
 }
 
 function renderPlayers() {
@@ -385,7 +487,12 @@ function renderPlayers() {
         `value${item.is_revealed ? "" : " hidden-value"}`,
         item.value
       );
-      if (item.is_revealed) setTooltip(value, item.description);
+      if (item.is_revealed) {
+        setTooltip(value, item.description);
+        if (item.key === "body_build") {
+          applyHeightTooltip(value, player.cards);
+        }
+      }
     });
 
     const canTarget = publicState.voting
@@ -618,13 +725,29 @@ document.getElementById("roll-d20").addEventListener("click", () => socket.emit(
 document.getElementById("change-card").addEventListener("click", () => {
   socket.emit("admin_change_card", {
     player_id: document.getElementById("admin-player").value,
-    category: document.getElementById("admin-category").value
+    category: document.getElementById("admin-category").value,
+    mode: document.getElementById("admin-add-mode").value,
+    manual_value: document.getElementById("admin-add-value").value
   });
 });
-document.getElementById("add-card").addEventListener("click", () => {
-  socket.emit("admin_add_card", {
-    player_id: document.getElementById("admin-player").value,
-    label: document.getElementById("extra-label").value,
-    value: document.getElementById("extra-value").value
+document.getElementById("transfer-card").addEventListener("click", () => {
+  socket.emit("admin_transfer_card", {
+    source_id: document.getElementById("transfer-source").value,
+    target_id: document.getElementById("transfer-target").value,
+    category: document.getElementById("transfer-category").value,
+    element_index: document.getElementById("transfer-index").value
+  });
+});
+
+const skillScaleHelp = document.getElementById("skill-scale-help");
+if (skillScaleHelp) {
+  configureTooltipPlacement(skillScaleHelp);
+  skillScaleHelp.addEventListener("mouseenter", () => configureTooltipPlacement(skillScaleHelp));
+  skillScaleHelp.addEventListener("focus", () => configureTooltipPlacement(skillScaleHelp));
+}
+
+window.addEventListener("resize", () => {
+  document.querySelectorAll(".tooltip-trigger, .help-badge").forEach((element) => {
+    configureTooltipPlacement(element);
   });
 });
