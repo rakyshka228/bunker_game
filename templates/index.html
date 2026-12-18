@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#111827">
   <title>Бункер — игра по сети</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=static_asset_version('style.css')) }}">
 </head>
 <body>
   <main class="page-shell">
@@ -29,6 +29,14 @@
           <input id="login-password" type="password" minlength="8" maxlength="128" autocomplete="current-password" required>
           <button class="button button-primary" type="submit">Войти</button>
         </form>
+        <div class="guest-login">
+          <p class="guest-warning">Можно войти просто по имени, без аккаунта. В гостевом режиме статистика не сохраняется, а создавать и сохранять собственные паки нельзя.</p>
+          <form id="guest-login-form" class="login-form">
+            <label for="guest-nickname">Имя в игре</label>
+            <input id="guest-nickname" minlength="2" maxlength="24" autocomplete="nickname" required>
+            <button class="button button-secondary" type="submit">Войти без аккаунта</button>
+          </form>
+        </div>
         <button id="show-register" class="text-button" type="button">Создать аккаунт</button>
       </div>
 
@@ -279,10 +287,17 @@
             <div class="eyebrow">Личная информация</div>
             <h2>Мои карты</h2>
           </div>
-          <span id="my-status" class="status-badge">В игре</span>
+          <div class="my-status-tags">
+            <span id="my-status" class="status-badge">В игре</span>
+            <span id="my-registration-status" class="status-badge guest-status hidden">Не зарегистрирован</span>
+          </div>
         </div>
         <p id="my-cards-hint" class="muted">Карты будут выданы после начала игры.</p>
         <div id="my-cards" class="my-cards-grid"></div>
+        <details class="action-cards-help">
+          <summary>Как применять карты действий</summary>
+          <p class="muted action-cards-hint">Укажите параметры под картой. Список игроков нужен только для выбора цели; некоторые карты доступны во время голосования.</p>
+        </details>
       </section>
 
       <section class="panel players-panel">
@@ -311,6 +326,6 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </main>
   <script src="https://cdn.socket.io/4.7.5/socket.io.min.js" crossorigin="anonymous"></script>
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="{{ url_for('static', filename='app.js', v=static_asset_version('app.js')) }}"></script>
 </body>
 </html>

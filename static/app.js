@@ -26,6 +26,8 @@ let editingPackId = null;
 let pendingEmail = "";
 let toastTimer = null;
 let restoringSession = false;
+let restoringGuestSession = false;
+let serverReady = false;
 let viewingProfileId = null;
 
 const emptyPack = {
@@ -45,6 +47,19 @@ const emptyPack = {
   facts: [],
   action_cards: [],
   events: []
+};
+
+const actionCategories = {
+  profession: "Профессия",
+  health: "Здоровье",
+  biology: "Биология",
+  body_build: "Телосложение",
+  hobby: "Хобби",
+  phobia: "Фобия",
+  human_trait: "Человеческая черта",
+  baggage_hands: "Предмет в руках",
+  baggage_large: "Крупный багаж",
+  fact: "Факт"
 };
 
 const tooltipText = {
@@ -158,8 +173,14 @@ function formatTime(seconds) {
 function renderAccount() {
   if (!account) return;
   document.getElementById("account-nickname").textContent = account.nickname;
-  document.getElementById("account-email").textContent = account.email;
-  if (viewingProfileId === account.id) renderProfileStats(account.stats);
+  document.getElementById("account-email").textContent = account.is_guest
+    ? "Гостевой вход — профиль и статистика не сохраняются"
+    : account.email;
+  document.getElementById("open-own-profile").classList.toggle("hidden", account.is_guest);
+  document.getElementById("new-pack").classList.toggle("hidden", account.is_guest);
+  if (!account.is_guest && viewingProfileId === account.id) {
+    renderProfileStats(account.stats);
+  }
 
   const select = document.getElementById("pack-select");
   const selected = publicState ? publicState.selected_pack_id : "base";
@@ -312,30 +333,258 @@ function renderEvents() {
   renderList("event-log", publicState.event_log, "Событий пока нет.");
 }
 
-function createActionTargetSelect(card) {
-  const select = document.createElement("select");
-  select.className = "action-target";
-  select.setAttribute("aria-label", "Выберите игрока для карты действия");
-  addOption(select, "", "Цель действия");
-  if (!publicState) return select;
-  const effectType = card.effect && card.effect.type;
-  const category = card.effect && card.effect.category;
-  publicState.players.forEach((player) => {
-    if (player.eliminated) return;
-    if (effectType === "swap" || effectType === "steal") {
-      if (player.id === own.id) return;
+function playerCard(player, category) {
+  return player && player.cards.find((card) => card.key === category);
+}
+
+function livePlayers() {
+  return publicState
+    ? publicState.players.filter((player) => !player.eliminated)
+    : [];
+}
+
+function actionNeighbors() {
+  const living = livePlayers();
+  const ownIndex = living.findIndex((player) => player.id === own.id);
+  if (ownIndex < 0 || living.length < 2) return [];
+  return [...new Set([
+    living[(ownIndex - 1 + living.length) % living.length].id,
+    living[(ownIndex + 1) % living.length].id
+  ])];
+}
+
+function openBaggageItems(player, category) {
+  const card = playerCard(player, category);
+  return card && card.is_revealed && Array.isArray(card.items) ? card.items : [];
+}
+
+function categoryChoices(effect) {
+  const candidates = Object.entries(actionCategories);
+  if (effect.category !== "choice") return [];
+  const living = livePlayers();
+  return candidates.filter(([category]) => {
+    if (effect.type === "circle_shift") {
+      return living.filter((player) => {
+        const card = playerCard(player, category);
+        return card && card.is_revealed;
+      }).length > 1;
     }
-    if (category) {
-      const targetCard = player.cards.find((item) => item.key === category);
-      if (!targetCard) return;
-      if (effectType === "redraw" || effectType === "swap" || effectType === "steal") {
-        if (!targetCard.is_revealed) return;
-      }
-      if (effectType === "force_reveal" && targetCard.is_revealed) return;
+    if (effect.type === "swap_open") {
+      return living.some((player) => player.id !== own.id);
     }
-    addOption(select, player.id, player.nickname);
+    if (effect.target === "even" || effect.target === "odd") {
+      return living.some((player, index) => {
+        const positionMatches = ((index + 1) % 2 === 0) === (effect.target === "even");
+        const card = playerCard(player, category);
+        return positionMatches && card && card.is_revealed;
+      });
+    }
+    return living.some((player) => {
+      const card = playerCard(player, category);
+      return card && card.is_revealed;
+    });
   });
-  return select;
+}
+
+function actionTargets(effect, category, baggageCategory) {
+  if (!publicState) return [];
+  const living = livePlayers();
+  const mode = effect.target || "single";
+  let candidates = living;
+  if (mode === "neighbor") {
+    const neighborIds = actionNeighbors();
+    candidates = living.filter((player) => neighborIds.includes(player.id));
+  } else if (mode === "self") {
+    candidates = living.filter((player) => player.id === own.id);
+  } else if (mode === "even" || mode === "odd" || mode === "global") {
+    return [];
+  }
+
+  if (["immunity", "mute_vote", "extra_against", "veto"].includes(effect.type)
+      && !publicState.voting) {
+    return [];
+  }
+  if (effect.type === "mute_vote") {
+    candidates = candidates.filter((player) => player.connected);
+  }
+  if (effect.type === "reroll_open" || effect.type === "redraw") {
+    candidates = candidates.filter((player) => {
+      const card = playerCard(player, category);
+      return card && card.is_revealed;
+    });
+  } else if (effect.type === "swap_open" || effect.type === "swap") {
+    candidates = candidates.filter((player) => player.id !== own.id);
+  } else if (effect.type === "force_reveal") {
+    candidates = candidates.filter((player) => {
+      if (effect.category === "random_closed") {
+        return Object.keys(actionCategories).some((key) => {
+          const card = playerCard(player, key);
+          return card && !card.is_revealed;
+        });
+      }
+      const card = playerCard(player, category);
+      return card && !card.is_revealed;
+    });
+  } else if (effect.type === "steal_neighbor" || effect.type === "dice_steal") {
+    candidates = candidates.filter((player) => {
+      if (player.id === own.id) return false;
+      const categories = baggageCategory
+        ? [baggageCategory]
+        : ["baggage_hands", "baggage_large"];
+      return categories.some((key) => openBaggageItems(player, key).length > 0);
+    });
+  } else if (effect.type === "steal") {
+    candidates = candidates.filter((player) => {
+      const card = playerCard(player, category);
+      return player.id !== own.id && card && card.is_revealed;
+    });
+  }
+  return candidates;
+}
+
+function createActionControls(card, container) {
+  const effect = card.effect || {};
+  const controls = {};
+  const mode = effect.target || "single";
+  const needsTarget = mode === "single" || mode === "neighbor";
+  const needsCategory =
+    effect.category === "choice" ||
+    effect.category === "baggage" ||
+    effect.type === "steal_neighbor" ||
+    effect.type === "dice_steal";
+
+  if (needsCategory) {
+    controls.category = document.createElement("select");
+    controls.category.className = "action-target";
+    controls.category.setAttribute("aria-label", "Категория карты действия");
+    addOption(controls.category, "", "Выберите категорию");
+    const choices = effect.category === "baggage"
+      ? [["baggage_hands", actionCategories.baggage_hands], ["baggage_large", actionCategories.baggage_large]]
+      : categoryChoices(effect);
+    choices.forEach(([key, label]) => addOption(controls.category, key, label));
+    container.appendChild(controls.category);
+  }
+
+  if (needsTarget) {
+    controls.target = document.createElement("select");
+    controls.target.className = "action-target";
+    controls.target.setAttribute("aria-label", "Выберите игрока для карты действия");
+    addOption(controls.target, "", "Выберите игрока");
+    container.appendChild(controls.target);
+  }
+
+  if (effect.type === "steal_neighbor" || effect.type === "dice_steal") {
+    controls.item = document.createElement("select");
+    controls.item.className = "action-target";
+    controls.item.setAttribute("aria-label", "Выберите вскрытый предмет");
+    addOption(controls.item, "", "Выберите вскрытый предмет");
+    container.appendChild(controls.item);
+  }
+
+  if (effect.type === "dice_steal") {
+    controls.bet = document.createElement("select");
+    controls.bet.className = "action-target";
+    controls.bet.setAttribute("aria-label", "Выберите чёт или нечёт");
+    addOption(controls.bet, "", "Ставка");
+    addOption(controls.bet, "even", "Чётное");
+    addOption(controls.bet, "odd", "Нечётное");
+    container.appendChild(controls.bet);
+  }
+
+  function refreshTargets() {
+    if (!controls.target) return;
+    const previous = controls.target.value;
+    controls.target.replaceChildren();
+    addOption(controls.target, "", "Выберите игрока");
+    const selectedCategory = controls.category ? controls.category.value : effect.category;
+    actionTargets(effect, selectedCategory, selectedCategory).forEach((player) => {
+      addOption(controls.target, player.id, player.nickname);
+    });
+    if ([...controls.target.options].some((option) => option.value === previous)) {
+      controls.target.value = previous;
+    }
+    refreshItems();
+  }
+
+  function refreshItems() {
+    if (!controls.item) return;
+    controls.item.replaceChildren();
+    addOption(controls.item, "", "Выберите вскрытый предмет");
+    const target = livePlayers().find((player) => player.id === (controls.target && controls.target.value));
+    const selectedCategory = controls.category && controls.category.value;
+    const categories = selectedCategory && selectedCategory !== "baggage"
+      ? [selectedCategory]
+      : ["baggage_hands", "baggage_large"];
+    categories.forEach((category) => {
+      openBaggageItems(target, category).forEach((item, index) => {
+        addOption(
+          controls.item,
+          `${category}:${index}`,
+          `${item.value} — ${actionCategories[category]}`
+        );
+      });
+    });
+  }
+
+  if (controls.category) controls.category.addEventListener("change", refreshTargets);
+  if (controls.target) controls.target.addEventListener("change", refreshItems);
+  refreshTargets();
+
+  const needsVoting = ["double_vote", "immunity", "mute_vote", "extra_against", "veto"]
+    .includes(effect.type);
+  function readinessMessage() {
+    if (!serverReady) {
+      return "Нет соединения с сервером.";
+    }
+    if (needsVoting && !publicState.voting) {
+      return "Эта карта действует только во время голосования.";
+    }
+    if (needsCategory && !controls.category.value) {
+      return controls.category.options.length > 1
+        ? "Выберите категорию."
+        : "Нет подходящих категорий для этой карты.";
+    }
+    if (needsTarget) {
+      if (!controls.target.value) {
+        return controls.target.options.length > 1
+          ? "Выберите игрока."
+          : "Нет подходящих игроков для этой карты.";
+      }
+      const selectedCategory = controls.category ? controls.category.value : effect.category;
+      const candidates = actionTargets(effect, selectedCategory, selectedCategory);
+      if (!candidates.some((player) => player.id === controls.target.value)) {
+        return "Выбранный игрок больше не подходит; выберите другого.";
+      }
+    }
+    if (controls.item && !controls.item.value) {
+      return controls.item.options.length > 1
+        ? "Выберите предмет."
+        : "Нет подходящих вскрытых предметов.";
+    }
+    if (controls.bet && !controls.bet.value) return "Выберите чёт или нечёт.";
+    return "";
+  }
+
+  function ready() {
+    return !readinessMessage();
+  }
+
+  function payload() {
+    const result = {};
+    if (controls.category) result.category = controls.category.value;
+    if (controls.target) result.target_id = controls.target.value;
+    if (controls.bet) result.bet = controls.bet.value;
+    if (controls.item && controls.item.value) {
+      const [category, index] = controls.item.value.split(":");
+      if (effect.type === "steal_neighbor" || effect.type === "dice_steal") {
+        result.category = category;
+      }
+      result.item_index = Number(index);
+    }
+    return result;
+  }
+
+  return { ready, readinessMessage, payload };
 }
 
 function heightTooltip(age, height) {
@@ -365,14 +614,28 @@ function renderMyCards() {
   myCards.replaceChildren();
   const hint = document.getElementById("my-cards-hint");
   const status = document.getElementById("my-status");
+  const registrationStatus = document.getElementById("my-registration-status");
   status.textContent = own.eliminated ? "Изгнан" : "В игре";
   status.classList.toggle("eliminated", own.eliminated);
+  registrationStatus.classList.toggle("hidden", !account || !account.is_guest);
   if (!publicState || !publicState.started) {
     hint.classList.remove("hidden");
     hint.textContent = "Карты будут выданы после начала игры.";
     return;
   }
   hint.classList.add("hidden");
+
+  const actionCardCount = own.cards.filter(
+    (card) => typeof card.key === "string" && card.key.startsWith("action_card_")
+  ).length;
+  if (actionCardCount !== 2) {
+    addText(
+      myCards,
+      "p",
+      "action-cards-warning",
+      `Ошибка раздачи: сервер передал ${actionCardCount} из 2 карт действия.`
+    );
+  }
 
   own.cards.forEach((card) => {
     const article = addText(myCards, "article", "my-card", "");
@@ -382,28 +645,49 @@ function renderMyCards() {
     applyHeightTooltip(value, own.cards);
     const actions = addText(article, "div", "card-actions", "");
     if (card.key.startsWith("action_card_")) {
-      const target = createActionTargetSelect(card);
-      actions.appendChild(target);
+      const controls = createActionControls(card, actions);
+      const targetMode = (card.effect && card.effect.target) || "single";
+      const requiresPlayer = targetMode === "single" || targetMode === "neighbor";
+      const actionStatus = addText(actions, "small", "muted action-card-status", "");
       const useButton = addText(
         actions,
         "button",
         "button button-secondary",
-        card.used ? "Использована" : "Применить к игроку"
+        card.used ? "Использована" : requiresPlayer ? "Применить к игроку" : "Применить"
       );
       useButton.type = "button";
-      useButton.disabled =
-        card.used ||
-        own.eliminated ||
-        !card.effect ||
-        target.options.length <= 1;
+      const updateUseButton = () => {
+        useButton.disabled =
+          card.used ||
+          own.eliminated ||
+          !serverReady ||
+          !card.effect ||
+          !publicState.started ||
+          !controls.ready();
+        const statusMessage = card.used
+          ? ""
+          : card.effect
+            ? controls.readinessMessage()
+            : "Эффект этой карты не настроен.";
+        actionStatus.textContent = statusMessage;
+        actionStatus.classList.toggle("hidden", !statusMessage);
+      };
+      Object.values(controls).forEach((control) => {
+        control.addEventListener("change", updateUseButton);
+      });
+      updateUseButton();
       useButton.addEventListener("click", () => {
-        if (!target.value) {
-          showToast("Сначала выберите игрока для действия.", true);
+        if (!serverReady) {
+          showToast("Нет соединения с сервером.", true);
+          return;
+        }
+        if (!controls.ready()) {
+          showToast(controls.readinessMessage(), true);
           return;
         }
         socket.emit("use_action_card", {
           card_key: card.key,
-          target_id: target.value
+          ...controls.payload()
         });
       });
     } else {
@@ -468,10 +752,30 @@ function renderPlayers() {
     const header = addText(card, "div", "player-card-header", "");
     const profileLink = addText(header, "button", "player-name player-profile-link", player.nickname);
     profileLink.type = "button";
-    profileLink.addEventListener("click", () => openProfile(player.id));
+    profileLink.disabled = player.is_guest;
+    if (!player.is_guest) {
+      profileLink.addEventListener("click", () => openProfile(player.id));
+    }
     const tags = addText(header, "div", "player-tags", "");
     if (player.is_host) addText(tags, "span", "tag host", "Ведущий");
+    if (player.is_guest) addText(tags, "span", "tag guest", "Не зарегистрирован");
     if (!player.connected) addText(tags, "span", "tag", "Не в сети");
+    const modifiers = publicState.vote_modifiers || {};
+    if (publicState.voting && (modifiers.double_vote || []).includes(player.id)) {
+      addText(tags, "span", "tag host", "2 голоса");
+    }
+    if (publicState.voting && (modifiers.muted || []).includes(player.id)) {
+      addText(tags, "span", "tag out", "Без голоса");
+    }
+    if (publicState.voting && (modifiers.extra_against || []).includes(player.id)) {
+      addText(tags, "span", "tag out", "+1 против");
+    }
+    if (publicState.voting && (modifiers.immune || []).includes(player.id)) {
+      addText(tags, "span", "tag host", "Иммунитет");
+    }
+    if (publicState.voting && (modifiers.veto || []).includes(player.id)) {
+      addText(tags, "span", "tag host", "Вето");
+    }
     addText(
       tags,
       "span",
@@ -500,7 +804,8 @@ function renderPlayers() {
     const canTarget = publicState.voting
       && own.canVote
       && !player.eliminated
-      && player.id !== own.id;
+      && player.id !== own.id
+      && !(modifiers.immune || []).includes(player.id);
     if (canTarget) {
       const voteButton = addText(card, "button", "button button-secondary vote-button", "Голосовать против");
       voteButton.type = "button";
@@ -543,25 +848,40 @@ function updateAccountData(data) {
 }
 
 socket.on("connect", () => {
+  serverReady = false;
   connectionStatus.textContent = "Подключено";
   connectionStatus.className = "connection-status online";
   const token = localStorage.getItem("bunker_session");
   if (token) {
     restoringSession = true;
     socket.emit("restore_session", { token });
+  } else if (localStorage.getItem("bunker_guest_session")) {
+    restoringGuestSession = true;
+    socket.emit("guest_login", {
+      token: localStorage.getItem("bunker_guest_session")
+    });
   } else {
     showAuth("login");
   }
 });
 
 socket.on("disconnect", () => {
+  serverReady = false;
   connectionStatus.textContent = "Нет соединения";
   connectionStatus.className = "connection-status offline";
+  if (publicState && own.cards.length) renderMyCards();
 });
 
 socket.on("authenticated", (data) => {
   restoringSession = false;
-  localStorage.setItem("bunker_session", data.token);
+  restoringGuestSession = false;
+  if (data.account.is_guest) {
+    localStorage.removeItem("bunker_session");
+    localStorage.setItem("bunker_guest_session", data.token);
+  } else {
+    localStorage.setItem("bunker_session", data.token);
+    localStorage.removeItem("bunker_guest_session");
+  }
   own.id = data.account.id;
   own.nickname = data.account.nickname;
   own.isHost = data.is_host;
@@ -583,6 +903,11 @@ socket.on("auth_error", (data) => {
     restoringSession = false;
     showAuth("login");
   }
+  if (restoringGuestSession) {
+    localStorage.removeItem("bunker_guest_session");
+    restoringGuestSession = false;
+    showAuth("login");
+  }
   showAuthError(data.message);
 });
 
@@ -601,6 +926,7 @@ socket.on("game_state", (state) => {
   renderAll();
 });
 socket.on("private_state", (state) => {
+  serverReady = socket.connected;
   own.isHost = state.is_host;
   own.eliminated = state.eliminated;
   own.cards = state.cards;
@@ -631,6 +957,13 @@ document.getElementById("login-form").addEventListener("submit", (event) => {
   });
 });
 
+document.getElementById("guest-login-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  socket.emit("guest_login", {
+    nickname: document.getElementById("guest-nickname").value
+  });
+});
+
 document.getElementById("register-form").addEventListener("submit", (event) => {
   event.preventDefault();
   socket.emit("register_request", {
@@ -650,6 +983,7 @@ document.getElementById("verify-form").addEventListener("submit", (event) => {
 
 document.getElementById("logout").addEventListener("click", () => {
   localStorage.removeItem("bunker_session");
+  localStorage.removeItem("bunker_guest_session");
   socket.emit("logout");
   window.setTimeout(() => window.location.reload(), 150);
 });

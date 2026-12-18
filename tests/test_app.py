@@ -27,6 +27,7 @@ class BunkerAppTests(unittest.TestCase):
         with app.state_lock:
             app.players.clear()
             app.socket_users.clear()
+            app.guest_sessions.clear()
             app.game.update(
                 {
                     "started": False,
@@ -34,6 +35,7 @@ class BunkerAppTests(unittest.TestCase):
                     "voting": False,
                     "eligible_voters": [],
                     "votes": {},
+                    "vote_modifiers": app.empty_vote_modifiers(),
                     "selected_pack_id": "base",
                     "selected_pack_owner": None,
                     "selected_pack_name": "Базовый пак",
@@ -83,6 +85,59 @@ class BunkerAppTests(unittest.TestCase):
         )
         return client, authenticated
 
+    def start_base_game(self, nicknames):
+        sessions = [
+            self.register(name, "{}@example.test".format(name.lower()))
+            for name in nicknames
+        ]
+        sessions[0][0].emit("start_game")
+        for client, _ in sessions:
+            client.get_received()
+        return sessions
+
+    def set_action_effect(self, account_id, effect, target="single", category=None, slot=1):
+        card = app.players[account_id]["cards"]["action_card_{}".format(slot)]
+        card["effect"] = {
+            "type": effect,
+            "target": target,
+            "category": category,
+        }
+        card["used"] = False
+
+    def test_guest_can_play_without_account_but_cannot_save_stats_or_packs(self):
+        guest = self.new_client()
+        guest.emit("guest_login", {"nickname": "GuestPlayer"})
+        guest_events = guest.get_received()
+        guest_auth = next(
+            event["args"][0]
+            for event in guest_events
+            if event["name"] == "authenticated"
+        )
+        self.assertTrue(guest_auth["account"]["is_guest"])
+        self.assertEqual(guest_auth["account"]["packs"], [])
+
+        reconnect = self.new_client()
+        reconnect.emit("guest_login", {"token": guest_auth["token"]})
+        reconnect_auth = next(
+            event["args"][0]
+            for event in reconnect.get_received()
+            if event["name"] == "authenticated"
+        )
+        self.assertEqual(reconnect_auth["account"]["id"], guest_auth["account"]["id"])
+
+        guest.emit("create_pack", {})
+        self.assertTrue(
+            any(event["name"] == "game_error" for event in guest.get_received())
+        )
+
+        _, account_auth = self.register("AccountPlayer", "account@example.test")
+        guest.emit("start_game")
+        self.assertTrue(app.game["started"])
+        self.assertIn(guest_auth["account"]["id"], app.players)
+        self.assertIsNone(app.get_account(guest_auth["account"]["id"]))
+        account = app.get_account(account_auth["account"]["id"])
+        self.assertEqual(account["games_played"], 1)
+
     def test_email_verification_and_unique_nicknames(self):
         self.register("UniqueName", "first@example.test")
         duplicate = self.new_client()
@@ -97,6 +152,613 @@ class BunkerAppTests(unittest.TestCase):
         events = duplicate.get_received()
         self.assertTrue(any(event["name"] == "auth_error" for event in events))
         self.assertFalse(any(event["name"] == "verification_sent" for event in events))
+
+    def test_base_action_card_deck_contains_all_61_records(self):
+        pack = app.load_base_pack()
+        cards = pack["action_cards"]
+        self.assertEqual(len(cards), 61)
+        self.assertEqual(len({card["name"] for card in cards}), 61)
+        self.assertTrue(
+            all(
+                set(card) == {"name", "description", "effect", "target", "category"}
+                for card in cards
+            )
+        )
+
+        player_cards = app.make_player_cards(pack)
+        action_cards = [
+            player_cards[key] for key in app.ACTION_CARD_KEYS
+        ]
+        self.assertEqual(
+            [card["label"] for card in action_cards],
+            ["Карта действия 1", "Карта действия 2"],
+        )
+        self.assertEqual(len({card["value"] for card in action_cards}), 2)
+
+        pack["action_cards"] = pack["action_cards"][:1]
+        player_cards = app.make_player_cards(pack)
+        self.assertEqual(
+            [player_cards[key]["label"] for key in app.ACTION_CARD_KEYS],
+            ["Карта действия 1", "Карта действия 2"],
+        )
+        self.assertEqual(
+            len({player_cards[key]["value"] for key in app.ACTION_CARD_KEYS}),
+            2,
+        )
+        self.assertTrue(
+            all(
+                player_cards[key]["effect"] is not None
+                for key in app.ACTION_CARD_KEYS
+            )
+        )
+
+        pack["action_cards"] = []
+        player_cards = app.make_player_cards(pack)
+        self.assertTrue(
+            all(
+                player_cards[key]["effect"] is not None
+                for key in app.ACTION_CARD_KEYS
+            )
+        )
+
+    def test_static_asset_urls_change_when_files_change(self):
+        response = app.app.test_client().get("/")
+        html = response.get_data(as_text=True)
+        for filename in ("style.css", "app.js"):
+            expected_url = "/static/{}?v={}".format(
+                filename, app.static_asset_version(filename)
+            )
+            self.assertIn(expected_url, html)
+
+    def test_app_script_starts_with_javascript_directive(self):
+        script_path = app.BASE_DIR / "static" / "app.js"
+        self.assertTrue(script_path.read_bytes().startswith(b'"use strict";'))
+
+    def test_game_start_sends_two_action_cards_to_each_player(self):
+        sessions = self.start_base_game(["TwoCardsHost", "TwoCardsGuest"])
+        app.broadcast_state()
+
+        for client, authenticated in sessions:
+            private_state = next(
+                event["args"][0]
+                for event in client.get_received()
+                if event["name"] == "private_state"
+            )
+            action_cards = [
+                card
+                for card in private_state["cards"]
+                if card["key"] in app.ACTION_CARD_KEYS
+            ]
+            self.assertEqual(len(action_cards), 2)
+            self.assertEqual(
+                [card["label"] for card in action_cards],
+                ["Карта действия 1", "Карта действия 2"],
+            )
+
+    def test_mass_reveal_and_reroll_only_affect_open_cards_at_matching_positions(self):
+        sessions = self.start_base_game(["MassHost", "MassEven", "MassOdd"])
+        clients = [session[0] for session in sessions]
+        ids = [session[1]["account"]["id"] for session in sessions]
+        app.game["player_order"] = ids
+        for account_id in ids:
+            app.players[account_id]["cards"]["health"]["is_revealed"] = False
+        self.set_action_effect(ids[0], "force_reveal", "even", "health")
+
+        clients[0].emit("use_action_card", {"card_key": "action_card_1"})
+
+        self.assertFalse(app.players[ids[0]]["cards"]["health"]["is_revealed"])
+        self.assertTrue(app.players[ids[1]]["cards"]["health"]["is_revealed"])
+        self.assertFalse(app.players[ids[2]]["cards"]["health"]["is_revealed"])
+
+        old_odd_value = app.players[ids[2]]["cards"]["health"]["value"]
+        self.set_action_effect(ids[0], "reroll_open", "even", "health", slot=2)
+        with patch.object(
+            app,
+            "draw_player_card",
+            return_value={"value": "Новое здоровье", "description": ""},
+        ):
+            clients[0].emit("use_action_card", {"card_key": "action_card_2"})
+
+        self.assertEqual(app.players[ids[1]]["cards"]["health"]["value"], "Новое здоровье")
+        self.assertTrue(app.players[ids[1]]["cards"]["health"]["is_revealed"])
+        self.assertEqual(app.players[ids[2]]["cards"]["health"]["value"], old_odd_value)
+        self.assertFalse(app.players[ids[2]]["cards"]["health"]["is_revealed"])
+        self.assertTrue(
+            any("Новое здоровье" in event["value"] for event in app.game["event_log"])
+        )
+
+    def test_mass_actions_without_effect_keep_cards_available(self):
+        sessions = self.start_base_game(["NoOpHost", "NoOpTarget"])
+        client = sessions[0][0]
+        host_id = sessions[0][1]["account"]["id"]
+        target_id = sessions[1][1]["account"]["id"]
+        app.game["player_order"] = [host_id, target_id]
+
+        app.players[target_id]["cards"]["profession"]["is_revealed"] = True
+        self.set_action_effect(host_id, "force_reveal", "even", "profession")
+        event_count = len(app.game["event_log"])
+        client.emit("use_action_card", {"card_key": "action_card_1"})
+
+        self.assertFalse(app.players[host_id]["cards"]["action_card_1"]["used"])
+        self.assertEqual(len(app.game["event_log"]), event_count)
+        errors = [
+            event["args"][0]["message"]
+            for event in client.get_received()
+            if event["name"] == "game_error"
+        ]
+        self.assertTrue(any("Карта не применена" in message for message in errors))
+
+        app.players[target_id]["cards"]["health"]["is_revealed"] = True
+        self.set_action_effect(host_id, "reroll_open", "even", "health", slot=2)
+        event_count = len(app.game["event_log"])
+        with patch.object(app, "draw_player_card", return_value=None):
+            client.emit("use_action_card", {"card_key": "action_card_2"})
+
+        self.assertFalse(app.players[host_id]["cards"]["action_card_2"]["used"])
+        self.assertEqual(len(app.game["event_log"]), event_count)
+        errors = [
+            event["args"][0]["message"]
+            for event in client.get_received()
+            if event["name"] == "game_error"
+        ]
+        self.assertTrue(any("Карта не применена" in message for message in errors))
+
+        app.players[host_id]["cards"]["body_build"]["is_revealed"] = True
+        self.set_action_effect(host_id, "circle_shift", "global", "choice")
+        event_count = len(app.game["event_log"])
+        client.emit(
+            "use_action_card",
+            {"card_key": "action_card_1", "category": "body_build"},
+        )
+        self.assertFalse(app.players[host_id]["cards"]["action_card_1"]["used"])
+        self.assertEqual(len(app.game["event_log"]), event_count)
+        self.assertTrue(
+            any(event["name"] == "game_error" for event in client.get_received())
+        )
+
+        app.game["world"]["items"] = []
+        app.game["pack_data"]["bunker_items"] = []
+        self.set_action_effect(
+            host_id, "bunker_reroll_item", "global", "bunker_items", slot=2
+        )
+        event_count = len(app.game["event_log"])
+        client.emit("use_action_card", {"card_key": "action_card_2"})
+        self.assertFalse(app.players[host_id]["cards"]["action_card_2"]["used"])
+        self.assertEqual(len(app.game["event_log"]), event_count)
+        self.assertTrue(
+            any(event["name"] == "game_error" for event in client.get_received())
+        )
+
+    def test_dice_steal_without_losing_item_does_not_consume_card(self):
+        sessions = self.start_base_game(["DiceNoOpHost", "DiceNoOpTarget"])
+        client = sessions[0][0]
+        host_id = sessions[0][1]["account"]["id"]
+        target_id = sessions[1][1]["account"]["id"]
+        app.set_card_values(
+            app.players[host_id]["cards"]["baggage_hands"], [], True
+        )
+        app.set_card_values(
+            app.players[target_id]["cards"]["baggage_hands"],
+            [{"value": "Фонарь", "description": ""}],
+            True,
+        )
+        self.set_action_effect(host_id, "dice_steal", "single", "baggage")
+        event_count = len(app.game["event_log"])
+
+        with patch.object(app.random, "randint", return_value=3):
+            client.emit(
+                "use_action_card",
+                {
+                    "card_key": "action_card_1",
+                    "target_id": target_id,
+                    "category": "baggage_hands",
+                    "item_index": 0,
+                    "bet": "even",
+                },
+            )
+
+        self.assertFalse(app.players[host_id]["cards"]["action_card_1"]["used"])
+        self.assertEqual(len(app.game["event_log"]), event_count)
+        self.assertEqual(
+            app.players[target_id]["cards"]["baggage_hands"]["value"], "Фонарь"
+        )
+        self.assertTrue(
+            any(event["name"] == "game_error" for event in client.get_received())
+        )
+
+    def test_self_target_action_does_not_need_target_id(self):
+        sessions = self.start_base_game(["SelfActionHost", "SelfActionTarget"])
+        client = sessions[0][0]
+        host_id = sessions[0][1]["account"]["id"]
+        card = app.players[host_id]["cards"]["body_build"]
+        card["is_revealed"] = True
+        self.set_action_effect(host_id, "reroll_open", "self", "body_build")
+
+        with patch.object(
+            app,
+            "draw_player_card",
+            return_value={"value": "Новая трансформация", "description": ""},
+        ):
+            client.emit("use_action_card", {"card_key": "action_card_1"})
+
+        self.assertEqual(card["value"], "Новая трансформация")
+        self.assertTrue(app.players[host_id]["cards"]["action_card_1"]["used"])
+        events = client.get_received()
+        self.assertTrue(any(event["name"] == "game_message" for event in events))
+        private_state = next(
+            event["args"][0]
+            for event in events
+            if event["name"] == "private_state"
+        )
+        self.assertTrue(
+            next(
+                card
+                for card in private_state["cards"]
+                if card["key"] == "action_card_1"
+            )["used"]
+        )
+
+    def test_single_reroll_and_swap_require_open_cards_and_keep_them_open(self):
+        sessions = self.start_base_game(["OpenHost", "OpenTarget"])
+        clients = [session[0] for session in sessions]
+        ids = [session[1]["account"]["id"] for session in sessions]
+        host_card = app.players[ids[0]]["cards"]["profession"]
+        target_card = app.players[ids[1]]["cards"]["profession"]
+        app.set_card_values(host_card, [{"value": "Повар", "description": ""}], False)
+        app.set_card_values(target_card, [{"value": "Инженер", "description": ""}], False)
+
+        self.set_action_effect(ids[0], "reroll_open", category="profession")
+        clients[0].emit(
+            "use_action_card",
+            {"card_key": "action_card_1", "target_id": ids[1]},
+        )
+        self.assertFalse(app.players[ids[0]]["cards"]["action_card_1"]["used"])
+        self.assertFalse(target_card["is_revealed"])
+        self.assertTrue(
+            any(
+                event["name"] == "game_error"
+                for event in clients[0].get_received()
+            )
+        )
+
+        target_card["is_revealed"] = True
+        with patch.object(
+            app,
+            "draw_player_card",
+            return_value={"value": "Капитан", "description": ""},
+        ):
+            clients[0].emit(
+                "use_action_card",
+                {"card_key": "action_card_1", "target_id": ids[1]},
+            )
+        self.assertEqual(target_card["value"], "Капитан")
+        self.assertTrue(target_card["is_revealed"])
+        clients[0].get_received()
+
+        self.set_action_effect(ids[0], "swap_open", category="profession", slot=2)
+        target_card["is_revealed"] = False
+        host_card["is_revealed"] = True
+        clients[0].emit(
+            "use_action_card",
+            {"card_key": "action_card_2", "target_id": ids[1]},
+        )
+        self.assertFalse(app.players[ids[0]]["cards"]["action_card_2"]["used"])
+        errors = [
+            event["args"][0]["message"]
+            for event in clients[0].get_received()
+            if event["name"] == "game_error"
+        ]
+        self.assertTrue(
+            any(
+                message
+                == "Нельзя применить: у выбранного игрока эта характеристика ещё не открыта."
+                for message in errors
+            )
+        )
+
+        target_card["is_revealed"] = True
+        clients[0].emit(
+            "use_action_card",
+            {"card_key": "action_card_2", "target_id": ids[1]},
+        )
+        self.assertEqual(host_card["value"], "Капитан")
+        self.assertEqual(target_card["value"], "Повар")
+        self.assertTrue(host_card["is_revealed"])
+        self.assertTrue(target_card["is_revealed"])
+        success_events = clients[0].get_received()
+        self.assertTrue(
+            any(
+                event["name"] == "game_state"
+                for event in success_events
+            )
+        )
+        self.assertTrue(any(event["name"] == "game_message" for event in success_events))
+
+    def test_neighbor_infection_random_reveal_and_circle_shift(self):
+        sessions = self.start_base_game(["CircleOne", "CircleTwo", "CircleThree"])
+        clients = [session[0] for session in sessions]
+        ids = [session[1]["account"]["id"] for session in sessions]
+        app.game["player_order"] = ids
+        health_card = app.players[ids[1]]["cards"]["health"]
+        app.set_card_values(health_card, [{"value": "Здоров", "description": ""}], False)
+        self.set_action_effect(ids[0], "infect_neighbor", "neighbor", "health")
+        with patch.object(
+            app,
+            "draw_player_card",
+            return_value={"value": "Грипп", "description": ""},
+        ):
+            clients[0].emit(
+                "use_action_card",
+                {"card_key": "action_card_1", "target_id": ids[1]},
+            )
+        self.assertEqual(health_card["value"], "Здоров | Грипп")
+        self.assertFalse(health_card["is_revealed"])
+        self.assertNotIn("Грипп", app.game["event_log"][-1]["value"])
+
+        self.set_action_effect(ids[0], "force_reveal", category="random_closed", slot=2)
+        with patch.object(app.secrets, "choice", return_value="profession"):
+            clients[0].emit(
+                "use_action_card",
+                {"card_key": "action_card_2", "target_id": ids[1]},
+            )
+        self.assertTrue(app.players[ids[1]]["cards"]["profession"]["is_revealed"])
+
+        values = ("Стажёр", "Любитель", "Эксперт")
+        for account_id, value in zip(ids, values):
+            app.set_card_values(
+                app.players[account_id]["cards"]["profession"],
+                [{"value": value, "description": ""}],
+                True,
+            )
+        self.set_action_effect(ids[1], "circle_shift", "global", "choice")
+        clients[1].emit(
+            "use_action_card",
+            {"card_key": "action_card_1", "category": "profession"},
+        )
+        self.assertEqual(
+            [
+                app.players[account_id]["cards"]["profession"]["value"]
+                for account_id in ids
+            ],
+            ["Эксперт", "Стажёр", "Любитель"],
+        )
+
+    def test_neighbor_steal_rejects_non_neighbors_and_moves_only_open_items(self):
+        sessions = self.start_base_game(["Thief", "NeighborOne", "NotNeighbor", "NeighborTwo"])
+        clients = [session[0] for session in sessions]
+        ids = [session[1]["account"]["id"] for session in sessions]
+        app.game["player_order"] = ids
+        app.set_card_values(
+            app.players[ids[0]]["cards"]["baggage_hands"],
+            [],
+            True,
+        )
+        app.set_card_values(
+            app.players[ids[3]]["cards"]["baggage_hands"],
+            [{"value": "Верёвка", "description": "Длинная верёвка"}],
+            True,
+        )
+        app.set_card_values(
+            app.players[ids[2]]["cards"]["baggage_hands"],
+            [{"value": "Фонарь", "description": ""}],
+            True,
+        )
+        self.set_action_effect(ids[0], "steal_neighbor", "neighbor", "baggage")
+
+        clients[0].emit(
+            "use_action_card",
+            {
+                "card_key": "action_card_1",
+                "target_id": ids[2],
+                "category": "baggage_hands",
+                "item_index": 0,
+            },
+        )
+        errors = clients[0].get_received()
+        self.assertTrue(any(event["name"] == "game_error" for event in errors))
+        self.assertFalse(app.players[ids[0]]["cards"]["action_card_1"]["used"])
+
+        clients[0].emit(
+            "use_action_card",
+            {
+                "card_key": "action_card_1",
+                "target_id": ids[3],
+                "category": "baggage_hands",
+                "item_index": 0,
+            },
+        )
+        self.assertEqual(
+            app.players[ids[0]]["cards"]["baggage_hands"]["value"],
+            "Верёвка",
+        )
+        self.assertEqual(
+            app.players[ids[3]]["cards"]["baggage_hands"]["value"],
+            "Пусто",
+        )
+        self.assertTrue(app.players[ids[3]]["cards"]["baggage_hands"]["is_revealed"])
+        self.assertIn("Верёвка", app.game["event_log"][-1]["value"])
+
+    def test_vote_modifiers_double_extra_veto_immunity_and_mute(self):
+        sessions = self.start_base_game(["VoteHost", "VoteMarked", "VoteVeto"])
+        clients = [session[0] for session in sessions]
+        ids = [session[1]["account"]["id"] for session in sessions]
+        app.game["player_order"] = ids
+        self.set_action_effect(ids[0], "double_vote", "self")
+        self.set_action_effect(ids[1], "extra_against", category=None)
+        self.set_action_effect(ids[2], "veto", category=None)
+
+        clients[0].emit("start_voting")
+        clients[0].emit(
+            "use_action_card",
+            {"card_key": "action_card_1"},
+        )
+        clients[1].emit(
+            "use_action_card",
+            {"card_key": "action_card_1", "target_id": ids[1]},
+        )
+        clients[2].emit(
+            "use_action_card",
+            {"card_key": "action_card_1", "target_id": ids[1]},
+        )
+        clients[0].emit("vote", {"target_id": ids[1]})
+        clients[1].emit("vote", {"target_id": ids[2]})
+        clients[2].emit("vote", {"target_id": ids[1]})
+
+        self.assertFalse(any(app.players[account_id]["eliminated"] for account_id in ids))
+        first_round_messages = [
+            event["args"][0]["message"]
+            for event in clients[0].get_received()
+            if event["name"] == "game_message"
+        ]
+        self.assertTrue(any("правом вето" in message.lower() for message in first_round_messages))
+
+        self.set_action_effect(ids[0], "immunity", "neighbor", category=None, slot=2)
+        self.set_action_effect(ids[2], "mute_vote", category=None, slot=2)
+        clients[0].emit("start_voting")
+        clients[0].emit(
+            "use_action_card",
+            {"card_key": "action_card_2", "target_id": ids[1]},
+        )
+        clients[2].emit(
+            "use_action_card",
+            {"card_key": "action_card_2", "target_id": ids[1]},
+        )
+        self.assertNotIn(ids[1], app.game["eligible_voters"])
+        self.assertIn(ids[1], app.game["vote_modifiers"]["immune"])
+        clients[0].emit("vote", {"target_id": ids[1]})
+        self.assertTrue(
+            any(event["name"] == "game_error" for event in clients[0].get_received())
+        )
+        clients[0].emit("vote", {"target_id": ids[2]})
+        clients[2].emit("vote", {"target_id": ids[0]})
+        self.assertFalse(app.game["voting"])
+        self.assertFalse(any(app.players[account_id]["eliminated"] for account_id in ids))
+
+    def test_dice_actions_and_bunker_events_are_recorded(self):
+        sessions = self.start_base_game(["EffectHost", "EffectTarget"])
+        clients = [session[0] for session in sessions]
+        ids = [session[1]["account"]["id"] for session in sessions]
+        app.game["player_order"] = ids
+        app.set_card_values(
+            app.players[ids[0]]["cards"]["baggage_hands"],
+            [{"value": "Фонарик", "description": ""}],
+            True,
+        )
+        app.set_card_values(
+            app.players[ids[1]]["cards"]["baggage_hands"],
+            [{"value": "Верёвка", "description": ""}],
+            True,
+        )
+        self.set_action_effect(ids[0], "dice_steal", "single", "baggage")
+        with patch.object(app.random, "randint", return_value=4):
+            clients[0].emit(
+                "use_action_card",
+                {
+                    "card_key": "action_card_1",
+                    "target_id": ids[1],
+                    "category": "baggage_hands",
+                    "item_index": 0,
+                    "bet": "even",
+                },
+            )
+        self.assertEqual(
+            app.players[ids[0]]["cards"]["baggage_hands"]["value"],
+            "Фонарик | Верёвка",
+        )
+        self.assertIn("4", app.game["event_log"][-1]["value"])
+        self.assertIn("Верёвка", app.game["event_log"][-1]["value"])
+
+        self.set_action_effect(ids[0], "dice_health", "self", "health", slot=2)
+        with patch.object(app.random, "randint", return_value=5):
+            clients[0].emit(
+                "use_action_card",
+                {"card_key": "action_card_2"},
+            )
+        self.assertEqual(
+            app.players[ids[0]]["cards"]["health"]["value"],
+            "Абсолютно здоров",
+        )
+        self.assertIn("5", app.game["event_log"][-1]["value"])
+
+    def test_dice_loss_and_bunker_cards_record_each_result(self):
+        sessions = self.start_base_game(["BunkerHost", "BunkerTarget"])
+        clients = [session[0] for session in sessions]
+        ids = [session[1]["account"]["id"] for session in sessions]
+        app.set_card_values(
+            app.players[ids[0]]["cards"]["baggage_hands"],
+            [{"value": "Фонарик", "description": ""}],
+            True,
+        )
+        app.set_card_values(
+            app.players[ids[1]]["cards"]["baggage_hands"],
+            [{"value": "Ключ", "description": ""}],
+            True,
+        )
+        self.set_action_effect(ids[0], "dice_steal", "single", "baggage")
+        with patch.object(app.random, "randint", return_value=3):
+            clients[0].emit(
+                "use_action_card",
+                {
+                    "card_key": "action_card_1",
+                    "target_id": ids[1],
+                    "category": "baggage_hands",
+                    "item_index": 0,
+                    "bet": "even",
+                },
+            )
+        self.assertEqual(app.players[ids[0]]["cards"]["baggage_hands"]["value"], "Пусто")
+        self.assertEqual(
+            app.players[ids[1]]["cards"]["baggage_hands"]["value"],
+            "Ключ | Фонарик",
+        )
+        self.assertIn("3", app.game["event_log"][-1]["value"])
+
+        health_card = app.players[ids[1]]["cards"]["health"]
+        health_was_revealed = health_card["is_revealed"]
+        self.set_action_effect(ids[1], "dice_health", "self", "health", slot=2)
+        with patch.object(
+            app,
+            "draw_player_card",
+            return_value={"value": "Грипп", "description": ""},
+        ), patch.object(app.random, "randint", return_value=1):
+            clients[1].emit(
+                "use_action_card",
+                {"card_key": "action_card_2"},
+            )
+        self.assertIn("Грипп", health_card["value"])
+        self.assertEqual(health_card["is_revealed"], health_was_revealed)
+        self.assertIn("1", app.game["event_log"][-1]["value"])
+
+        app.game["pack_data"]["bunker_items"] = [{"name": "Новая дверь"}]
+        app.game["world"]["items"] = [{"value": "Старая дверь", "description": ""}]
+        app.game["pack_data"]["bunker_problems"] = [{"name": "Протечка"}]
+        self.set_action_effect(ids[0], "bunker_reroll_item", "global", "bunker_items", slot=2)
+        with patch.object(app.random, "randrange", return_value=0), patch.object(
+            app.secrets,
+            "choice",
+            return_value=app.game["pack_data"]["bunker_items"][0],
+        ):
+            clients[0].emit(
+                "use_action_card",
+                {"card_key": "action_card_2"},
+            )
+        self.assertEqual(app.game["world"]["items"][0]["value"], "Новая дверь")
+        self.assertIn("Новая дверь", app.game["event_log"][-1]["value"])
+
+        self.set_action_effect(ids[1], "bunker_add_problem", "global", "bunker_problems")
+        before = len(app.game["active_problems"])
+        with patch.object(
+            app.secrets,
+            "choice",
+            return_value=app.game["pack_data"]["bunker_problems"][0],
+        ):
+            clients[1].emit(
+                "use_action_card",
+                {"card_key": "action_card_1"},
+            )
+        self.assertEqual(len(app.game["active_problems"]), before + 1)
+        self.assertEqual(app.game["active_problems"][-1]["name"], "Протечка")
+        self.assertIn("Протечка", app.game["event_log"][-1]["value"])
 
     def test_smtp_exception_text_is_printed(self):
         client = self.new_client()

@@ -1,178 +1,429 @@
 [
   {
-    "name": "Раскрыть профессию",
-    "description": "Насильно открывает профессию выбранного игрока. Если профессия уже открыта, карта не срабатывает.",
-    "effect": {
-      "type": "force_reveal",
-      "category": "profession"
-    }
+    "name": "Смена профессии",
+    "description": "Замени вскрытую Профессию (свою или любого игрока) на новую случайную.",
+    "effect": "reroll_open",
+    "target": "single",
+    "category": "profession"
   },
   {
-    "name": "Раскрыть здоровье",
-    "description": "Насильно открывает состояние здоровья выбранного игрока. Уже открытую характеристику раскрыть повторно нельзя.",
-    "effect": {
-      "type": "force_reveal",
-      "category": "health"
-    }
+    "name": "Медицинская реформа",
+    "description": "Замени вскрытое Здоровье (своё или любого игрока) на новое случайное.",
+    "effect": "reroll_open",
+    "target": "single",
+    "category": "health"
   },
   {
-    "name": "Новая профессия",
-    "description": "Выберите игрока: его профессия будет заменена случайной.",
-    "effect": {
-      "type": "redraw",
-      "category": "profession"
-    }
+    "name": "Трансформация тела",
+    "description": "Замени вскрытое Телосложение (своё или любого игрока) на новое случайное.",
+    "effect": "reroll_open",
+    "target": "single",
+    "category": "body_build"
+  },
+  {
+    "name": "Новое увлечение",
+    "description": "Замени вскрытое Хобби (своё или любого игрока) на новое случайное.",
+    "effect": "reroll_open",
+    "target": "single",
+    "category": "hobby"
+  },
+  {
+    "name": "Психотерапия",
+    "description": "Замени вскрытую Фобию (свою или любого игрока) на новую случайную.",
+    "effect": "reroll_open",
+    "target": "single",
+    "category": "phobia"
+  },
+  {
+    "name": "Переучёт рук",
+    "description": "Замени вскрытый Предмет в руках (свой или любого игрока) на новый случайный.",
+    "effect": "reroll_open",
+    "target": "single",
+    "category": "baggage_hands"
+  },
+  {
+    "name": "Переучёт багажа",
+    "description": "Замени вскрытый Крупный багаж (свой или любого игрока) на новый случайный.",
+    "effect": "reroll_open",
+    "target": "single",
+    "category": "baggage_large"
+  },
+  {
+    "name": "Переписывание истории",
+    "description": "Замени вскрытый Факт (свой или любого игрока) на новый случайный.",
+    "effect": "reroll_open",
+    "target": "single",
+    "category": "fact"
+  },
+  {
+    "name": "Джокер замены",
+    "description": "Выбери любую вскрытую характеристику у себя или другого игрока и замени её на новую случайную.",
+    "effect": "reroll_open",
+    "target": "single",
+    "category": "choice"
   },
   {
     "name": "Обмен профессиями",
-    "description": "Выберите игрока: вы обменяетесь с ним профессиями.",
-    "effect": {
-      "type": "swap",
-      "category": "profession"
-    }
-  },
-  {
-    "name": "Новое здоровье",
-    "description": "Выберите игрока: его состояние здоровья будет заменено случайным.",
-    "effect": {
-      "type": "redraw",
-      "category": "health"
-    }
+    "description": "Обменяйся вскрытой Профессией с выбранным игроком.",
+    "effect": "swap_open",
+    "target": "single",
+    "category": "profession"
   },
   {
     "name": "Обмен здоровьем",
-    "description": "Выберите игрока: вы обменяетесь с ним состоянием здоровья.",
-    "effect": {
-      "type": "swap",
-      "category": "health"
-    }
-  },
-  {
-    "name": "Новая биология",
-    "description": "Выберите игрока: его биологические характеристики будут заменены случайными.",
-    "effect": {
-      "type": "redraw",
-      "category": "biology"
-    }
-  },
-  {
-    "name": "Обмен биологией",
-    "description": "Выберите игрока: вы обменяетесь с ним биологическими характеристиками.",
-    "effect": {
-      "type": "swap",
-      "category": "biology"
-    }
-  },
-  {
-    "name": "Новое телосложение",
-    "description": "Выберите игрока: его телосложение будет сгенерировано заново случайным образом.",
-    "effect": {
-      "type": "redraw",
-      "category": "body_build"
-    }
+    "description": "Обменяйся вскрытым Здоровьем с выбранным игроком.",
+    "effect": "swap_open",
+    "target": "single",
+    "category": "health"
   },
   {
     "name": "Обмен телосложением",
-    "description": "Выберите игрока: вы обменяетесь с ним телосложением.",
-    "effect": {
-      "type": "swap",
-      "category": "body_build"
-    }
-  },
-  {
-    "name": "Новая черта характера",
-    "description": "Выберите игрока: его человеческая черта будет заменена случайной.",
-    "effect": {
-      "type": "redraw",
-      "category": "human_trait"
-    }
-  },
-  {
-    "name": "Обмен чертами характера",
-    "description": "Выберите игрока: вы обменяетесь с ним человеческими чертами.",
-    "effect": {
-      "type": "swap",
-      "category": "human_trait"
-    }
-  },
-  {
-    "name": "Новое хобби",
-    "description": "Выберите игрока: его хобби будет заменено случайным.",
-    "effect": {
-      "type": "redraw",
-      "category": "hobby"
-    }
+    "description": "Обменяйся вскрытым Телосложением с выбранным игроком.",
+    "effect": "swap_open",
+    "target": "single",
+    "category": "body_build"
   },
   {
     "name": "Обмен хобби",
-    "description": "Выберите игрока: вы обменяетесь с ним хобби.",
-    "effect": {
-      "type": "swap",
-      "category": "hobby"
-    }
-  },
-  {
-    "name": "Новая фобия",
-    "description": "Выберите игрока: его фобия будет заменена случайной.",
-    "effect": {
-      "type": "redraw",
-      "category": "phobia"
-    }
+    "description": "Обменяйся вскрытым Хобби с выбранным игроком.",
+    "effect": "swap_open",
+    "target": "single",
+    "category": "hobby"
   },
   {
     "name": "Обмен фобиями",
-    "description": "Выберите игрока: вы обменяетесь с ним фобиями.",
-    "effect": {
-      "type": "swap",
-      "category": "phobia"
-    }
+    "description": "Обменяйся вскрытой Фобией с выбранным игроком.",
+    "effect": "swap_open",
+    "target": "single",
+    "category": "phobia"
   },
   {
-    "name": "Новая ручная кладь",
-    "description": "Выберите игрока: его ручная кладь будет заменена случайной.",
-    "effect": {
-      "type": "redraw",
-      "category": "baggage_hands"
-    }
-  },
-  {
-    "name": "Обмен ручной кладью",
-    "description": "Выберите игрока: вы обменяетесь с ним ручной кладью.",
-    "effect": {
-      "type": "swap",
-      "category": "baggage_hands"
-    }
-  },
-  {
-    "name": "Новый крупный багаж",
-    "description": "Выберите игрока: его крупный багаж будет заменён случайным.",
-    "effect": {
-      "type": "redraw",
-      "category": "baggage_large"
-    }
+    "name": "Обмен предметами в руках",
+    "description": "Обменяйся вскрытым Предметом в руках с выбранным игроком.",
+    "effect": "swap_open",
+    "target": "single",
+    "category": "baggage_hands"
   },
   {
     "name": "Обмен крупным багажом",
-    "description": "Выберите игрока: вы обменяетесь с ним крупным багажом.",
-    "effect": {
-      "type": "swap",
-      "category": "baggage_large"
-    }
-  },
-  {
-    "name": "Новый факт",
-    "description": "Выберите игрока: его дополнительный факт будет заменён случайным.",
-    "effect": {
-      "type": "redraw",
-      "category": "fact"
-    }
+    "description": "Обменяйся вскрытым Крупным багажом с выбранным игроком.",
+    "effect": "swap_open",
+    "target": "single",
+    "category": "baggage_large"
   },
   {
     "name": "Обмен фактами",
-    "description": "Выберите игрока: вы обменяетесь с ним дополнительными фактами.",
-    "effect": {
-      "type": "swap",
-      "category": "fact"
-    }
+    "description": "Обменяйся вскрытым Фактом с выбранным игроком.",
+    "effect": "swap_open",
+    "target": "single",
+    "category": "fact"
+  },
+  {
+    "name": "Джокер обмена",
+    "description": "Выбери любую категорию и обменяйся вскрытой картой с выбранным игроком.",
+    "effect": "swap_open",
+    "target": "single",
+    "category": "choice"
+  },
+  {
+    "name": "Карманник",
+    "description": "Укради любой вскрытый предмет (из рук или крупный багаж) у своего соседа сверху или снизу.",
+    "effect": "steal_neighbor",
+    "target": "neighbor",
+    "category": "baggage"
+  },
+  {
+    "name": "Заражение",
+    "description": "Выбери соседа сверху или снизу: он подхватывает случайную новую болезнь (добавляется к его здоровью).",
+    "effect": "infect_neighbor",
+    "target": "neighbor",
+    "category": "health"
+  },
+  {
+    "name": "Прикрытие",
+    "description": "Выбери соседа сверху или снизу: в текущем раунде голосования против него нельзя голосовать.",
+    "effect": "immunity",
+    "target": "neighbor",
+    "category": null
+  },
+  {
+    "name": "Допрос чётных",
+    "description": "Все живые игроки на чётных позициях в списке немедленно вскрывают Профессию.",
+    "effect": "force_reveal",
+    "target": "even",
+    "category": "profession"
+  },
+  {
+    "name": "Медосмотр чётных",
+    "description": "Все живые игроки на чётных позициях в списке немедленно вскрывают Здоровье.",
+    "effect": "force_reveal",
+    "target": "even",
+    "category": "health"
+  },
+  {
+    "name": "Взвешивание чётных",
+    "description": "Все живые игроки на чётных позициях в списке немедленно вскрывают Телосложение.",
+    "effect": "force_reveal",
+    "target": "even",
+    "category": "body_build"
+  },
+  {
+    "name": "Клуб по интересам (чётные)",
+    "description": "Все живые игроки на чётных позициях в списке немедленно вскрывают Хобби.",
+    "effect": "force_reveal",
+    "target": "even",
+    "category": "hobby"
+  },
+  {
+    "name": "Паника чётных",
+    "description": "Все живые игроки на чётных позициях в списке немедленно вскрывают Фобию.",
+    "effect": "force_reveal",
+    "target": "even",
+    "category": "phobia"
+  },
+  {
+    "name": "Обыск чётных",
+    "description": "Все живые игроки на чётных позициях в списке немедленно вскрывают свой Багаж / Предмет в руках.",
+    "effect": "force_reveal",
+    "target": "even",
+    "category": "baggage_hands"
+  },
+  {
+    "name": "Разоблачение чётных",
+    "description": "Все живые игроки на чётных позициях в списке немедленно вскрывают Факт.",
+    "effect": "force_reveal",
+    "target": "even",
+    "category": "fact"
+  },
+  {
+    "name": "Допрос нечётных",
+    "description": "Все живые игроки на нечётных позициях в списке немедленно вскрывают Профессию.",
+    "effect": "force_reveal",
+    "target": "odd",
+    "category": "profession"
+  },
+  {
+    "name": "Медосмотр нечётных",
+    "description": "Все живые игроки на нечётных позициях в списке немедленно вскрывают Здоровье.",
+    "effect": "force_reveal",
+    "target": "odd",
+    "category": "health"
+  },
+  {
+    "name": "Взвешивание нечётных",
+    "description": "Все живые игроки на нечётных позициях в списке немедленно вскрывают Телосложение.",
+    "effect": "force_reveal",
+    "target": "odd",
+    "category": "body_build"
+  },
+  {
+    "name": "Клуб по интересам (нечётные)",
+    "description": "Все живые игроки на нечётных позициях в списке немедленно вскрывают Хобби.",
+    "effect": "force_reveal",
+    "target": "odd",
+    "category": "hobby"
+  },
+  {
+    "name": "Паника нечётных",
+    "description": "Все живые игроки на нечётных позициях в списке немедленно вскрывают Фобию.",
+    "effect": "force_reveal",
+    "target": "odd",
+    "category": "phobia"
+  },
+  {
+    "name": "Обыск нечётных",
+    "description": "Все живые игроки на нечётных позициях в списке немедленно вскрывают свой Багаж / Предмет в руках.",
+    "effect": "force_reveal",
+    "target": "odd",
+    "category": "baggage_hands"
+  },
+  {
+    "name": "Разоблачение нечётных",
+    "description": "Все живые игроки на нечётных позициях в списке немедленно вскрывают Факт.",
+    "effect": "force_reveal",
+    "target": "odd",
+    "category": "fact"
+  },
+  {
+    "name": "Переквалификация чётных",
+    "description": "У всех живых игроков на чётных позициях вскрытая Профессия заменяется на новую случайную.",
+    "effect": "reroll_open",
+    "target": "even",
+    "category": "profession"
+  },
+  {
+    "name": "Мутация чётных",
+    "description": "У всех живых игроков на чётных позициях вскрытое Здоровье заменяется на новое случайное.",
+    "effect": "reroll_open",
+    "target": "even",
+    "category": "health"
+  },
+  {
+    "name": "Метаморфоза чётных",
+    "description": "У всех живых игроков на чётных позициях вскрытое Телосложение заменяется на новое случайное.",
+    "effect": "reroll_open",
+    "target": "even",
+    "category": "body_build"
+  },
+  {
+    "name": "Смена увлечений (чётные)",
+    "description": "У всех живых игроков на чётных позициях вскрытое Хобби заменяется на новое случайное.",
+    "effect": "reroll_open",
+    "target": "even",
+    "category": "hobby"
+  },
+  {
+    "name": "Терапия чётных",
+    "description": "У всех живых игроков на чётных позициях вскрытая Фобия заменяется на новую случайную.",
+    "effect": "reroll_open",
+    "target": "even",
+    "category": "phobia"
+  },
+  {
+    "name": "Потеря груза (чётные)",
+    "description": "У всех живых игроков на чётных позициях вскрытый Багаж / Предмет в руках заменяется на новый случайный.",
+    "effect": "reroll_open",
+    "target": "even",
+    "category": "baggage_hands"
+  },
+  {
+    "name": "Стирание памяти (чётные)",
+    "description": "У всех живых игроков на чётных позициях вскрытый Факт заменяется на новый случайный.",
+    "effect": "reroll_open",
+    "target": "even",
+    "category": "fact"
+  },
+  {
+    "name": "Джокер переброса (чётные)",
+    "description": "Выбери любую категорию: у всех живых игроков на чётных позициях эта вскрытая характеристика заменяется на новую случайную.",
+    "effect": "reroll_open",
+    "target": "even",
+    "category": "choice"
+  },
+  {
+    "name": "Переквалификация нечётных",
+    "description": "У всех живых игроков на нечётных позициях вскрытая Профессия заменяется на новую случайную.",
+    "effect": "reroll_open",
+    "target": "odd",
+    "category": "profession"
+  },
+  {
+    "name": "Мутация нечётных",
+    "description": "У всех живых игроков на нечётных позициях вскрытое Здоровье заменяется на новое случайное.",
+    "effect": "reroll_open",
+    "target": "odd",
+    "category": "health"
+  },
+  {
+    "name": "Метаморфоза нечётных",
+    "description": "У всех живых игроков на нечётных позициях вскрытое Телосложение заменяется на новое случайное.",
+    "effect": "reroll_open",
+    "target": "odd",
+    "category": "body_build"
+  },
+  {
+    "name": "Смена увлечений (нечётные)",
+    "description": "У всех живых игроков на нечётных позициях вскрытое Хобби заменяется на новое случайное.",
+    "effect": "reroll_open",
+    "target": "odd",
+    "category": "hobby"
+  },
+  {
+    "name": "Терапия нечётных",
+    "description": "У всех живых игроков на нечётных позициях вскрытая Фобия заменяется на новую случайную.",
+    "effect": "reroll_open",
+    "target": "odd",
+    "category": "phobia"
+  },
+  {
+    "name": "Потеря груза (нечётные)",
+    "description": "У всех живых игроков на нечётных позициях вскрытый Багаж / Предмет в руках заменяется на новый случайный.",
+    "effect": "reroll_open",
+    "target": "odd",
+    "category": "baggage_hands"
+  },
+  {
+    "name": "Стирание памяти (нечётные)",
+    "description": "У всех живых игроков на нечётных позициях вскрытый Факт заменяется на новый случайный.",
+    "effect": "reroll_open",
+    "target": "odd",
+    "category": "fact"
+  },
+  {
+    "name": "Джокер переброса (нечётные)",
+    "description": "Выбери любую категорию: у всех живых игроков на нечётных позициях эта вскрытая характеристика заменяется на новую случайную.",
+    "effect": "reroll_open",
+    "target": "odd",
+    "category": "choice"
+  },
+  {
+    "name": "Громкий голос",
+    "description": "В текущем раунде твой голос на голосовании считается за 2.",
+    "effect": "double_vote",
+    "target": "self",
+    "category": null
+  },
+  {
+    "name": "Кляп",
+    "description": "Выбери любого игрока: он лишается права голоса в текущем раунде.",
+    "effect": "mute_vote",
+    "target": "single",
+    "category": null
+  },
+  {
+    "name": "Чёрная метка",
+    "description": "Выбери любого игрока: он автоматически получает +1 голос против себя в этом текущем голосовании.",
+    "effect": "extra_against",
+    "target": "single",
+    "category": null
+  },
+  {
+    "name": "Право вето",
+    "description": "Применяется на голосовании: отменяет изгнание выбранного игрока в этом раунде (никто не выбывает).",
+    "effect": "veto",
+    "target": "single",
+    "category": null
+  },
+  {
+    "name": "Провокация",
+    "description": "Выбери любого игрока: он немедленно вскрывает одну случайную закрытую характеристику.",
+    "effect": "force_reveal",
+    "target": "single",
+    "category": "random_closed"
+  },
+  {
+    "name": "Ставка на кубик",
+    "description": "Выбери игрока, его вскрытый предмет и загадай Чётное или Нечётное. Бросок кубика (1–6): угадал — забираешь предмет себе; промахнулся — отдаёшь свой случайный вскрытый предмет этому игроку.",
+    "effect": "dice_steal",
+    "target": "single",
+    "category": "baggage"
+  },
+  {
+    "name": "Рулетка здоровья",
+    "description": "Бросок кубика (1–6): если выпало 4–6 — ты полностью излечиваешься («Абсолютно здоров»); если 1–3 — получаешь дополнительную случайную болезнь.",
+    "effect": "dice_health",
+    "target": "self",
+    "category": "health"
+  },
+  {
+    "name": "Сдвиг по кругу",
+    "description": "Выбери любую категорию: все живые игроки передают свою вскрытую карту этой категории соседу снизу по кругу.",
+    "effect": "circle_shift",
+    "target": "global",
+    "category": "choice"
+  },
+  {
+    "name": "Ревизия бункера",
+    "description": "Один случайный предмет внутри бункера заменяется на новый случайный из списка.",
+    "effect": "bunker_reroll_item",
+    "target": "global",
+    "category": "bunker_items"
+  },
+  {
+    "name": "Аварийная тревога",
+    "description": "В бункере внезапно появляется 1 новая случайная проблема.",
+    "effect": "bunker_add_problem",
+    "target": "global",
+    "category": "bunker_problems"
   }
 ]

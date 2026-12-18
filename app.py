@@ -70,15 +70,45 @@ PLAYER_CATEGORIES = {
 }
 ACTION_CARD_KEYS = ("action_card_1", "action_card_2")
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+ACTION_EFFECT_TYPES = {
+    "reroll_open",
+    "swap_open",
+    "steal_neighbor",
+    "infect_neighbor",
+    "immunity",
+    "force_reveal",
+    "double_vote",
+    "mute_vote",
+    "extra_against",
+    "veto",
+    "dice_steal",
+    "dice_health",
+    "circle_shift",
+    "bunker_reroll_item",
+    "bunker_add_problem",
+    "redraw",
+    "swap",
+    "steal",
+}
+ACTION_TARGETS = {"single", "self", "neighbor", "even", "odd", "global"}
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
-socketio = SocketIO(app, cors_allowed_origins=[])
+app.config["TEMPLATES_AUTO_RELOAD"] = True
+
+
+def static_asset_version(filename):
+    return (BASE_DIR / "static" / filename).stat().st_mtime_ns
+
+
+app.jinja_env.globals["static_asset_version"] = static_asset_version
+socketio = SocketIO(app, cors_allowed_origins="*")
 initialize()
 
 state_lock = threading.RLock()
 players = {}
 socket_users = {}
+guest_sessions = {}
 game = {
     "started": False,
     "world": None,
@@ -86,6 +116,13 @@ game = {
     "voting": False,
     "eligible_voters": [],
     "votes": {},
+    "vote_modifiers": {
+        "double_vote": set(),
+        "muted": set(),
+        "extra_against": [],
+        "immune": set(),
+        "veto": set(),
+    },
     "selected_pack_id": "base",
     "selected_pack_owner": None,
     "selected_pack_name": "Базовый пак",
@@ -159,13 +196,41 @@ def validate_pack_data(value):
         effect = card.get("effect")
         if effect is None:
             continue
-        if not isinstance(effect, dict):
-            raise ValueError("Эффект карты действия должен быть объектом.")
-        if effect.get("type") not in {"redraw", "swap", "steal", "force_reveal"}:
+        if isinstance(effect, dict):
+            effect_type = effect.get("type")
+            category = effect.get("category")
+            if not isinstance(effect_type, str) or effect_type not in {
+                "redraw",
+                "swap",
+                "steal",
+                "force_reveal",
+            }:
+                raise ValueError(
+                    "Тип эффекта старой карты должен быть redraw, swap, steal или force_reveal."
+                )
+            if not isinstance(category, str) or category not in PLAYER_CATEGORIES:
+                raise ValueError("У эффекта указана неизвестная характеристика.")
+            continue
+        if not isinstance(effect, str) or effect not in ACTION_EFFECT_TYPES:
             raise ValueError(
-                "Тип эффекта карты должен быть redraw, swap, steal или force_reveal."
+                "У карты указан неизвестный эффект."
             )
-        if effect.get("category") not in PLAYER_CATEGORIES:
+        target = card.get("target")
+        if not isinstance(target, str) or target not in ACTION_TARGETS:
+            raise ValueError("У эффекта указана неизвестная цель.")
+        if "category" not in card:
+            raise ValueError("У карты действия должно быть указано поле category.")
+        category = card.get("category")
+        allowed_categories = set(PLAYER_CATEGORIES) | {
+            "choice",
+            "random_closed",
+            "baggage",
+            "bunker_items",
+            "bunker_problems",
+        }
+        if category is not None and (
+            not isinstance(category, str) or category not in allowed_categories
+        ):
             raise ValueError("У эффекта указана неизвестная характеристика.")
 
     for event in result["events"]:
@@ -291,6 +356,8 @@ def display_card(value):
             "title",
             "description",
             "effect",
+            "target",
+            "category",
             "chance",
             "type",
             "seats",
@@ -473,6 +540,107 @@ def player_card_content(category, items, age, filename):
     return card_content(chosen, category)
 
 
+def draw_player_card(category, player):
+    if not isinstance(category, str) or category not in PLAYER_CATEGORIES:
+        return None
+    age = player_age(player)
+    if category == "body_build":
+        items = game["pack_data"].get("body_build", [])
+        if items and not filter_cards_by_age(items, age):
+            return None
+        return generate_body_build(age, items)
+
+    source_category = PLAYER_CATEGORIES[category][1]
+    items = game["pack_data"].get(source_category, [])
+    filename = PACK_FILES[source_category]
+    if category == "baggage_hands":
+        items = baggage_items(game["pack_data"], "hands")
+        filename = "baggage.json (size: hands)"
+    elif category == "baggage_large":
+        items = baggage_items(game["pack_data"], "large")
+        filename = "baggage.json (size: large)"
+    if not filter_cards_by_age(items, age):
+        return None
+    return player_card_content(category, items, age, filename)
+
+
+def is_player_category(category):
+    return isinstance(category, str) and category in PLAYER_CATEGORIES
+
+
+def stored_card_values(card):
+    values = card.get("values")
+    if isinstance(values, list):
+        return [
+            {"value": str(item.get("value", "")), "description": str(item.get("description", ""))}
+            for item in values
+            if isinstance(item, dict) and item.get("value")
+        ]
+    if card.get("value") and card["value"] != "Пусто":
+        return [{
+            "value": str(card["value"]),
+            "description": str(card.get("description", "")),
+        }]
+    return []
+
+
+def set_card_values(card, values, revealed=True):
+    card["values"] = list(values)
+    card["value"] = " | ".join(item["value"] for item in values) or "Пусто"
+    card["description"] = " | ".join(
+        item["description"] for item in values if item.get("description")
+    )
+    card["is_revealed"] = revealed
+
+
+def add_card_value(card, value):
+    values = stored_card_values(card)
+    values.append(value)
+    set_card_values(card, values, True)
+
+
+def remove_card_value(card, index):
+    values = stored_card_values(card)
+    if index < 0 or index >= len(values):
+        return None
+    removed = values.pop(index)
+    set_card_values(card, values, True)
+    return removed
+
+
+def ordered_live_player_ids():
+    return [
+        account_id
+        for account_id in ordered_account_ids()
+        if not players[account_id]["eliminated"]
+    ]
+
+
+def neighboring_player_ids(account_id):
+    live_ids = ordered_live_player_ids()
+    if account_id not in live_ids or len(live_ids) < 2:
+        return []
+    index = live_ids.index(account_id)
+    return list(dict.fromkeys((
+        live_ids[(index - 1) % len(live_ids)],
+        live_ids[(index + 1) % len(live_ids)],
+    )))
+
+
+def empty_vote_modifiers():
+    return {
+        "double_vote": set(),
+        "muted": set(),
+        "extra_against": [],
+        "immune": set(),
+        "veto": set(),
+    }
+
+
+def log_game_event(message, description=""):
+    game["event_log"].append({"value": message, "description": description})
+
+
 def select_card(items, filename, category=None):
     if not items:
         return {"value": EMPTY_DATA_TEXT.format(filename=filename), "description": ""}
@@ -520,6 +688,21 @@ def make_character_card(key, label, content, effect=None):
     return card
 
 
+def normalized_action_effect(raw_card):
+    effect = raw_card.get("effect")
+    if isinstance(effect, dict):
+        normalized = dict(effect)
+        normalized.setdefault("target", "single")
+        return normalized
+    if isinstance(effect, str):
+        return {
+            "type": effect,
+            "target": raw_card.get("target", "single"),
+            "category": raw_card.get("category"),
+        }
+    return None
+
+
 def make_player_cards(pack):
     cards = {}
     age = generate_age()
@@ -543,25 +726,30 @@ def make_player_cards(pack):
         cards[key] = make_character_card(key, label, value)
 
     deck = pack["action_cards"]
-    valid_cards = [card for card in deck if isinstance(card, dict)]
-    selected_cards = (
-        secrets.SystemRandom().sample(valid_cards, min(2, len(valid_cards)))
-        if valid_cards
-        else []
+    valid_cards = [
+        card
+        for card in deck
+        if isinstance(card, dict) and normalized_action_effect(card) is not None
+    ]
+    if len(valid_cards) < len(ACTION_CARD_KEYS):
+        valid_cards = [
+            card
+            for card in load_base_pack()["action_cards"]
+            if isinstance(card, dict) and normalized_action_effect(card) is not None
+        ]
+    if len(valid_cards) < len(ACTION_CARD_KEYS):
+        raise ValueError("В базовом паке должно быть минимум две карты действия.")
+    selected_cards = secrets.SystemRandom().sample(
+        valid_cards, len(ACTION_CARD_KEYS)
     )
-    for key, raw_card in zip(ACTION_CARD_KEYS, selected_cards):
-        if raw_card:
-            content = card_content(raw_card)
-            effect = raw_card.get("effect") if isinstance(raw_card.get("effect"), dict) else None
-        else:
-            content = {
-                "value": EMPTY_DATA_TEXT.format(filename="action_cards.json"),
-                "description": "",
-            }
-            effect = None
+    for index, (key, raw_card) in enumerate(
+        zip(ACTION_CARD_KEYS, selected_cards), start=1
+    ):
+        content = card_content(raw_card)
+        effect = normalized_action_effect(raw_card)
         cards[key] = {
             "key": key,
-            "label": "Карта действия",
+            "label": "Карта действия {}".format(index),
             "value": content["value"],
             "description": content["description"],
             "is_revealed": False,
@@ -593,6 +781,12 @@ def public_cards(player):
             "description": card.get("description", "") if card["is_revealed"] else "",
             "is_revealed": card["is_revealed"],
             "used": card["used"],
+            "items": (
+                stored_card_values(card)
+                if card["key"] in {"baggage_hands", "baggage_large"}
+                and card["is_revealed"]
+                else []
+            ),
         }
         for card in player["cards"].values()
     ]
@@ -628,6 +822,10 @@ def broadcast_state():
         "voting": game["voting"],
         "votes_cast": sum(1 for voter in game["votes"] if voter in players),
         "eligible_count": len(game["eligible_voters"]),
+        "vote_modifiers": {
+            key: sorted(values)
+            for key, values in game["vote_modifiers"].items()
+        },
         "selected_pack_id": game["selected_pack_id"],
         "selected_pack_name": game["selected_pack_name"],
         "capacity": game["capacity"],
@@ -647,6 +845,7 @@ def broadcast_state():
             {
                 "id": account_id,
                 "nickname": player["nickname"],
+                "is_guest": player["is_guest"],
                 "is_host": player["is_host"],
                 "eliminated": player["eliminated"],
                 "connected": player["connected"],
@@ -671,6 +870,7 @@ def broadcast_state():
                         game["voting"]
                         and player["account_id"] in game["eligible_voters"]
                         and player["account_id"] not in game["votes"]
+                        and player["account_id"] not in game["vote_modifiers"]["muted"]
                     ),
                 },
                 to=sid,
@@ -689,7 +889,15 @@ def send_error(message):
 def require_player():
     player = current_player()
     if not player:
-        send_error("Сначала войдите в аккаунт.")
+        send_error("Сначала войдите в игру.")
+        return None
+    return player
+
+
+def require_registered_player():
+    player = require_player()
+    if player and player["is_guest"]:
+        send_error("Для этой функции нужен зарегистрированный аккаунт.")
         return None
     return player
 
@@ -773,6 +981,9 @@ def increment_stat(account_id, column):
     }
     if column not in allowed:
         raise ValueError("Unknown statistic")
+    player = players.get(account_id)
+    if player and player["is_guest"]:
+        return
     with database() as connection:
         connection.execute(
             "UPDATE accounts SET {} = {} + 1 WHERE id = ?".format(column, column),
@@ -804,11 +1015,24 @@ def capacity_for(player_count):
 
 
 def emit_authenticated(player, token, sid):
+    account = (
+        {
+            "id": player["account_id"],
+            "email": "",
+            "nickname": player["nickname"],
+            "profile_description": "",
+            "stats": None,
+            "packs": [],
+            "is_guest": True,
+        }
+        if player["is_guest"]
+        else account_payload(player["account_id"])
+    )
     socketio.emit(
         "authenticated",
         {
             "token": token,
-            "account": account_payload(player["account_id"]),
+            "account": account,
             "is_host": player["is_host"],
         },
         to=sid,
@@ -831,6 +1055,7 @@ def attach_account(account, token):
             player = {
                 "account_id": account_id,
                 "nickname": account["nickname"],
+                "is_guest": False,
                 "is_host": not any(item["is_host"] for item in players.values()),
                 "eliminated": False,
                 "connected": True,
@@ -849,6 +1074,58 @@ def attach_account(account, token):
         if sid not in player["sids"]:
             player["sids"].append(sid)
         player["nickname"] = account["nickname"]
+        socket_users[sid] = account_id
+        join_room(ROOM)
+        emit_authenticated(player, token, sid)
+        broadcast_state()
+        return True
+
+
+def attach_guest(session, token):
+    sid = request.sid
+    account_id = session["id"]
+    with state_lock:
+        player = players.get(account_id)
+        if game["started"] and not player:
+            emit("auth_error", {"message": "Игра уже началась. Новые игроки не принимаются."})
+            return False
+        if not game["started"] and not player and len(players) >= MAX_PLAYERS:
+            emit("auth_error", {"message": "Лобби заполнено: максимум 15 игроков."})
+            return False
+
+        if not player:
+            with database() as connection:
+                registered = connection.execute(
+                    "SELECT 1 FROM accounts WHERE nickname = ? COLLATE NOCASE",
+                    (session["nickname"],),
+                ).fetchone()
+            if registered or any(
+                item["nickname"].casefold() == session["nickname"].casefold()
+                for item in players.values()
+            ):
+                emit("auth_error", {"message": "Это имя больше недоступно для гостевого входа."})
+                return False
+            player = {
+                "account_id": account_id,
+                "nickname": session["nickname"],
+                "is_guest": True,
+                "is_host": not any(item["is_host"] for item in players.values()),
+                "eliminated": False,
+                "connected": True,
+                "sid": sid,
+                "sids": [sid],
+                "cards": {},
+                "extra_cards": {},
+            }
+            players[account_id] = player
+            if player["is_host"] and not game["started"]:
+                game["selected_pack_id"] = "base"
+                game["selected_pack_owner"] = account_id
+                game["selected_pack_name"] = "Базовый пак"
+        player["sid"] = sid
+        player["connected"] = True
+        if sid not in player["sids"]:
+            player["sids"].append(sid)
         socket_users[sid] = account_id
         join_room(ROOM)
         emit_authenticated(player, token, sid)
@@ -997,7 +1274,11 @@ def capacity_and_events(pack, player_count, problems=None):
 
 def finish_voting():
     vote_totals = {}
-    for target in game["votes"].values():
+    for voter_id, target in game["votes"].items():
+        if target in players and not players[target]["eliminated"]:
+            weight = 2 if voter_id in game["vote_modifiers"]["double_vote"] else 1
+            vote_totals[target] = vote_totals.get(target, 0) + weight
+    for target in game["vote_modifiers"]["extra_against"]:
         if target in players and not players[target]["eliminated"]:
             vote_totals[target] = vote_totals.get(target, 0) + 1
 
@@ -1006,18 +1287,23 @@ def finish_voting():
         highest = max(vote_totals.values())
         winners = [account_id for account_id, total in vote_totals.items() if total == highest]
         if len(winners) == 1:
-            expelled = players[winners[0]]
-            expelled["eliminated"] = True
-            increment_stat(expelled["account_id"], "games_expelled")
-            result_message = "{} изгнан(а) большинством голосов.".format(
-                expelled["nickname"]
-            )
+            expelled_id = winners[0]
+            if expelled_id in game["vote_modifiers"]["veto"]:
+                result_message = "Изгнание отменено правом вето. Никто не выбыл."
+            else:
+                expelled = players[expelled_id]
+                expelled["eliminated"] = True
+                increment_stat(expelled["account_id"], "games_expelled")
+                result_message = "{} изгнан(а) большинством голосов.".format(
+                    expelled["nickname"]
+                )
         else:
             result_message = "Голосование завершено вничью. Никто не изгнан."
 
     game["voting"] = False
     game["eligible_voters"] = []
     game["votes"] = {}
+    game["vote_modifiers"] = empty_vote_modifiers()
     broadcast_state()
     socketio.emit("game_message", {"message": result_message}, to=ROOM)
 
@@ -1042,6 +1328,49 @@ def index():
     return render_template("index.html")
 
 
+@socketio.on("guest_login")
+@game_synchronized
+def guest_login(payload):
+    if not isinstance(payload, dict):
+        emit("auth_error", {"message": "Введите имя для входа без регистрации."})
+        return
+    token = str(payload.get("token", "")).strip()
+    if token:
+        with state_lock:
+            session = guest_sessions.get(hash_secret(token))
+        if not session:
+            emit("auth_error", {"message": "Гостевая сессия истекла. Введите имя ещё раз."})
+            return
+        if not attach_guest(session, token):
+            guest_sessions.pop(hash_secret(token), None)
+        return
+
+    nickname = str(payload.get("nickname", "")).strip()
+    if not 2 <= len(nickname) <= 24:
+        emit("auth_error", {"message": "Имя должно содержать от 2 до 24 символов."})
+        return
+    with database() as connection:
+        registered = connection.execute(
+            "SELECT 1 FROM accounts WHERE nickname = ? COLLATE NOCASE",
+            (nickname,),
+        ).fetchone()
+    if registered:
+        emit("auth_error", {"message": "Это имя уже зарегистрировано. Войдите в аккаунт."})
+        return
+    if any(
+        player["nickname"].casefold() == nickname.casefold()
+        for player in players.values()
+    ):
+        emit("auth_error", {"message": "Это имя уже используется в игре."})
+        return
+
+    token = secrets.token_urlsafe(32)
+    session = {"id": "guest_" + uuid.uuid4().hex, "nickname": nickname}
+    guest_sessions[hash_secret(token)] = session
+    if not attach_guest(session, token):
+        guest_sessions.pop(hash_secret(token), None)
+
+
 @socketio.on("register_request")
 def register_request(payload):
     if not isinstance(payload, dict):
@@ -1056,6 +1385,14 @@ def register_request(payload):
     if not 2 <= len(nickname) <= 24:
         emit("auth_error", {"message": "Никнейм должен содержать от 2 до 24 символов."})
         return
+    with state_lock:
+        if any(
+            player["is_guest"]
+            and player["nickname"].casefold() == nickname.casefold()
+            for player in players.values()
+        ):
+            emit("auth_error", {"message": "Этот никнейм сейчас используется гостем."})
+            return
     if not 8 <= len(password) <= 128:
         emit("auth_error", {"message": "Пароль должен содержать от 8 до 128 символов."})
         return
@@ -1195,11 +1532,16 @@ def logout():
     player = require_player()
     if not player:
         return
-    with database() as connection:
-        connection.execute(
-            "UPDATE accounts SET session_token_hash = NULL WHERE id = ?",
-            (player["account_id"],),
-        )
+    if player["is_guest"]:
+        for token_hash, session in list(guest_sessions.items()):
+            if session["id"] == player["account_id"]:
+                guest_sessions.pop(token_hash, None)
+    else:
+        with database() as connection:
+            connection.execute(
+                "UPDATE accounts SET session_token_hash = NULL WHERE id = ?",
+                (player["account_id"],),
+            )
     for sid in list(player["sids"]):
         socketio.server.disconnect(sid, namespace="/")
 
@@ -1207,7 +1549,7 @@ def logout():
 @socketio.on("get_profile")
 @game_synchronized
 def get_profile(payload):
-    if not require_player():
+    if not require_registered_player():
         return
     profile_id = payload.get("player_id") if isinstance(payload, dict) else None
     if not isinstance(profile_id, str) or not profile_id:
@@ -1223,7 +1565,7 @@ def get_profile(payload):
 @socketio.on("update_profile")
 @game_synchronized
 def update_profile(payload):
-    player = require_player()
+    player = require_registered_player()
     if not player or not isinstance(payload, dict):
         return
     description = payload.get("description")
@@ -1246,7 +1588,7 @@ def update_profile(payload):
 @socketio.on("create_pack")
 @game_synchronized
 def create_pack(payload):
-    player = require_player()
+    player = require_registered_player()
     if not player or not isinstance(payload, dict):
         return
     name = str(payload.get("name", "")).strip()
@@ -1293,7 +1635,7 @@ def create_pack(payload):
 @socketio.on("save_pack")
 @game_synchronized
 def save_pack(payload):
-    player = require_player()
+    player = require_registered_player()
     if not player or not isinstance(payload, dict):
         return
     pack_id = str(payload.get("id", ""))
@@ -1339,7 +1681,7 @@ def save_pack(payload):
 @socketio.on("delete_pack")
 @game_synchronized
 def delete_pack(payload):
-    player = require_player()
+    player = require_registered_player()
     if not player or not isinstance(payload, dict):
         return
     pack_id = str(payload.get("id", ""))
@@ -1472,6 +1814,7 @@ def start_game():
         game["voting"] = False
         game["eligible_voters"] = []
         game["votes"] = {}
+        game["vote_modifiers"] = empty_vote_modifiers()
         game["timer"] = None
         game["timer_version"] += 1
         game["last_die"] = None
@@ -1525,140 +1868,463 @@ def reveal_card(payload):
 @game_synchronized
 def use_action_card(payload):
     player = require_player()
-    if not player or not isinstance(payload, dict):
+    if not player:
+        return
+    if not isinstance(payload, dict):
+        send_error("Некорректный запрос карты действия.")
         return
     if not game["started"] or player["eliminated"]:
         send_error("Карта действия сейчас недоступна.")
         return
     card_key = payload.get("card_key")
-    target_id = payload.get("target_id")
-    if not isinstance(card_key, str) or not isinstance(target_id, str):
-        send_error("Укажите карту и игрока для действия.")
+    if not isinstance(card_key, str):
+        send_error("Укажите карту действия.")
         return
     card = player["cards"].get(card_key)
-    target = players.get(target_id)
     if card_key not in ACTION_CARD_KEYS or not card or not card["effect"]:
         send_error("У этой карты нет доступного эффекта.")
         return
     if card["used"]:
         send_error("Эта карта действия уже использована.")
         return
-    if not target or target["eliminated"]:
-        send_error("Выберите игрока, который еще в игре.")
-        return
-
     effect = card["effect"]
-    category = effect["category"]
-    target_card = target["cards"].get(category)
-    if not target_card:
-        send_error("У выбранного игрока нет такой характеристики.")
-        return
-    if effect["type"] == "redraw":
-        if not target_card["is_revealed"]:
-            send_error("Замена запрещена: характеристика цели ещё закрыта.")
+    effect_type = effect.get("type")
+    target_mode = effect.get("target", "single")
+    raw_category = effect.get("category")
+    category = payload.get("category") if raw_category == "choice" else raw_category
+    target_id = (
+        player["account_id"]
+        if target_mode == "self"
+        else payload.get("target_id")
+    )
+    target = players.get(target_id) if isinstance(target_id, str) else None
+    result = ""
+    finish_after_action = False
+
+    def require_target(neighbors_only=False):
+        if not isinstance(target_id, str) or not target or target["eliminated"]:
+            send_error("Выберите игрока, который еще в игре.")
+            return False
+        if neighbors_only and target_id not in neighboring_player_ids(player["account_id"]):
+            send_error("Можно выбрать только живого соседа сверху или снизу.")
+            return False
+        return True
+
+    def require_open_card(target_player, category_key):
+        target_character = target_player["cards"].get(category_key)
+        if not target_character or not target_character["is_revealed"]:
+            if target_player["account_id"] == player["account_id"]:
+                send_error("Нельзя применить: ваша характеристика ещё не открыта.")
+            else:
+                send_error(
+                    "Нельзя применить: у выбранного игрока эта характеристика ещё не открыта."
+                )
+            return None
+        return target_character
+
+    def draw_for(target_player, category_key):
+        content = draw_player_card(category_key, target_player)
+        if content is None:
+            send_error("Нет подходящих карточек для этой характеристики и возраста.")
+        return content
+
+    def apply_reroll(target_player, category_key):
+        target_character = require_open_card(target_player, category_key)
+        if not target_character:
+            return None
+        content = draw_for(target_player, category_key)
+        if content is None:
+            return None
+        set_card_values(
+            target_character,
+            [{"value": content["value"], "description": content["description"]}],
+            True,
+        )
+        return content["value"]
+
+    def apply_force_reveal(target_player, category_key):
+        target_character = target_player["cards"].get(category_key)
+        if not target_character:
+            return False
+        if target_character["is_revealed"]:
+            return False
+        target_character["is_revealed"] = True
+        increment_stat(target_player["account_id"], "cards_revealed")
+        return True
+
+    def complete_action(message):
+        card["used"] = True
+        card["is_revealed"] = True
+        increment_stat(player["account_id"], "actions_used")
+        log_game_event(
+            "{} использовал «{}»: {}".format(player["nickname"], card["value"], message)
+        )
+        broadcast_state()
+        socketio.emit("game_message", {"message": message}, to=ROOM)
+
+    def reject_no_targets():
+        send_error("Карта не применена: подходящих целей не найдено.")
+
+    if effect_type in {"reroll_open", "redraw"}:
+        if not is_player_category(category):
+            send_error("Выберите категорию для переброса.")
             return
-        age = player_age(target)
-        if category == "body_build":
-            source_items = game["pack_data"].get("body_build", [])
-            items = filter_cards_by_age(source_items, age)
-            if source_items and not items:
-                send_error("Нет подходящих карточек для возраста этого игрока.")
+        if target_mode in {"even", "odd"}:
+            matching_ids = [
+                account_id
+                for position, account_id in enumerate(ordered_live_player_ids(), start=1)
+                if (position % 2 == 0) == (target_mode == "even")
+                and players[account_id]["cards"][category]["is_revealed"]
+            ]
+            replacements = []
+            for account_id in matching_ids:
+                content = draw_player_card(category, players[account_id])
+                if content:
+                    replacements.append((account_id, content))
+            for account_id, content in replacements:
+                set_card_values(
+                    players[account_id]["cards"][category],
+                    [{"value": content["value"], "description": content["description"]}],
+                    True,
+                )
+            if not replacements:
+                reject_no_targets()
                 return
-            content = generate_body_build(age, items)
+            result = "Новые значения: {}.".format(
+                "; ".join(
+                    "{} — {}".format(players[account_id]["nickname"], content["value"])
+                    for account_id, content in replacements
+                )
+            )
         else:
-            source_category = PLAYER_CATEGORIES[category][1]
-            items = game["pack_data"][source_category]
-            if category == "baggage_hands":
-                items = baggage_items(game["pack_data"], "hands")
-            elif category == "baggage_large":
-                items = baggage_items(game["pack_data"], "large")
-            if not filter_cards_by_age(items, age):
-                send_error("Нет подходящих карточек для возраста этого игрока.")
+            if not require_target():
                 return
-            content = player_card_content(category, items, age, PACK_FILES[source_category])
-        target_card["value"] = content["value"]
-        target_card["description"] = content["description"]
-        target_card["values"] = [{
-            "value": content["value"],
-            "description": content["description"],
-        }]
-        target_card["is_revealed"] = True
-    elif effect["type"] == "swap":
-        own_card = player["cards"].get(category)
-        if not own_card or player["account_id"] == target_id:
+            replaced_value = apply_reroll(target, category)
+            if replaced_value is None:
+                return
+            result = "У игрока {} характеристика «{}» заменена на «{}».".format(
+                target["nickname"],
+                PLAYER_CATEGORIES[category][0],
+                replaced_value,
+            )
+    elif effect_type in {"swap_open", "swap"}:
+        if not is_player_category(category):
+            send_error("Выберите характеристику для обмена.")
+            return
+        if not require_target():
+            return
+        if target_id == player["account_id"]:
             send_error("Для обмена выберите другого игрока.")
             return
-        if not target_card["is_revealed"]:
-            send_error("Обмен запрещён: характеристика цели закрыта.")
+        own_card = require_open_card(player, category)
+        target_card = require_open_card(target, category)
+        if not own_card or not target_card:
             return
-        if not own_card["is_revealed"]:
-            send_error("Обмен запрещён: ваша характеристика закрыта.")
-            return
-        own_card["value"], target_card["value"] = target_card["value"], own_card["value"]
-        own_card["description"], target_card["description"] = (
-            target_card.get("description", ""),
-            own_card.get("description", ""),
-        )
-        own_card["values"], target_card["values"] = (
-            target_card.get("values", [{"value": target_card["value"], "description": target_card.get("description", "")}]),
-            own_card.get("values", [{"value": own_card["value"], "description": own_card.get("description", "")}]),
-        )
-        own_card["is_revealed"], target_card["is_revealed"] = (
-            target_card["is_revealed"],
-            own_card["is_revealed"],
-        )
-    elif effect["type"] == "steal":
-        own_card = player["cards"].get(category)
-        if not own_card or player["account_id"] == target_id:
-            send_error("Для кражи выберите другого игрока.")
-            return
-        if not target_card["is_revealed"]:
-            send_error("Кража запрещена: характеристика цели закрыта.")
-            return
-        stolen_value = {
-            "value": target_card["value"],
-            "description": target_card.get("description", ""),
-        }
-        own_values = own_card.get("values")
-        if not isinstance(own_values, list) or not own_values:
-            own_values = [{
-                "value": own_card["value"],
-                "description": own_card.get("description", ""),
-            }]
-        own_values.append(stolen_value)
-        own_card["values"] = own_values
-        own_card["value"] = " | ".join(str(item["value"]) for item in own_values)
-        own_card["description"] = " | ".join(
-            str(item["description"]) for item in own_values if item.get("description")
-        )
+        for key in ("value", "description", "values"):
+            own_card[key], target_card[key] = target_card.get(key), own_card.get(key)
         own_card["is_revealed"] = True
-        target_card["values"] = []
-        target_card["value"] = "Пусто"
-        target_card["description"] = ""
         target_card["is_revealed"] = True
-    elif effect["type"] == "force_reveal":
-        if target_card["is_revealed"]:
-            send_error("Эта характеристика уже открыта.")
+        result = "{} обменялся характеристикой «{}» с {}: теперь у него «{}», у цели «{}».".format(
+            player["nickname"],
+            PLAYER_CATEGORIES[category][0],
+            target["nickname"],
+            own_card["value"],
+            target_card["value"],
+        )
+    elif effect_type in {"steal_neighbor", "steal"}:
+        if effect_type == "steal_neighbor":
+            if not require_target(neighbors_only=True):
+                return
+            category = payload.get("category")
+            item_index = payload.get("item_index")
+            if not isinstance(category, str) or category not in {
+                "baggage_hands",
+                "baggage_large",
+            }:
+                send_error("Выберите вскрытый предмет соседа.")
+                return
+            target_card = require_open_card(target, category)
+            if not target_card:
+                return
+            if isinstance(item_index, bool) or not isinstance(item_index, int):
+                send_error("Выберите предмет для кражи.")
+                return
+            stolen_value = remove_card_value(target_card, item_index)
+            if not stolen_value:
+                send_error("Выбранный предмет больше недоступен.")
+                return
+            add_card_value(player["cards"][category], stolen_value)
+            result = "{} украл «{}» у соседа {}.".format(
+                player["nickname"], stolen_value["value"], target["nickname"]
+            )
+        else:
+            if not is_player_category(category):
+                send_error("Не удалось определить характеристику для кражи.")
+                return
+            if not require_target():
+                return
+            if target_id == player["account_id"]:
+                send_error("Для кражи выберите другого игрока.")
+                return
+            target_card = require_open_card(target, category)
+            if not target_card:
+                return
+            stolen_values = stored_card_values(target_card)
+            if not stolen_values:
+                send_error("У выбранного игрока нечего красть.")
+                return
+            for stolen_value in stolen_values:
+                add_card_value(player["cards"][category], stolen_value)
+            set_card_values(target_card, [], True)
+            result = "{} украл вскрытую характеристику «{}» у {}.".format(
+                player["nickname"], PLAYER_CATEGORIES[category][0], target["nickname"]
+            )
+    elif effect_type == "infect_neighbor":
+        if not require_target(neighbors_only=True):
             return
-        target_card["is_revealed"] = True
-        increment_stat(target["account_id"], "cards_revealed")
+        health_card = target["cards"]["health"]
+        illness = draw_for(target, "health")
+        if illness is None:
+            return
+        revealed = health_card["is_revealed"]
+        values = stored_card_values(health_card)
+        values.append({"value": illness["value"], "description": illness["description"]})
+        set_card_values(health_card, values, revealed)
+        result = "{} получил дополнительную болезнь от соседа {}{}.".format(
+            target["nickname"],
+            player["nickname"],
+            ": {}".format(illness["value"]) if revealed else "",
+        )
+    elif effect_type == "force_reveal":
+        if target_mode in {"even", "odd"}:
+            if not is_player_category(category):
+                send_error("Не удалось определить характеристику для раскрытия.")
+                return
+            revealed_ids = []
+            for position, account_id in enumerate(ordered_live_player_ids(), start=1):
+                if (position % 2 == 0) == (target_mode == "even"):
+                    if apply_force_reveal(players[account_id], category):
+                        revealed_ids.append(account_id)
+            if not revealed_ids:
+                reject_no_targets()
+                return
+            result = "Вскрыты карты «{}»: {}.".format(
+                PLAYER_CATEGORIES[category][0],
+                "; ".join(
+                    "{} — {}".format(
+                        players[account_id]["nickname"],
+                        players[account_id]["cards"][category]["value"],
+                    )
+                    for account_id in revealed_ids
+                ),
+            )
+        else:
+            if not require_target():
+                return
+            if raw_category == "random_closed":
+                closed_categories = [
+                    key
+                    for key in PLAYER_CATEGORIES
+                    if not target["cards"][key]["is_revealed"]
+                ]
+                if not closed_categories:
+                    send_error("У выбранного игрока нет закрытых характеристик.")
+                    return
+                category = secrets.choice(closed_categories)
+            if not is_player_category(category):
+                send_error("Не удалось определить характеристику для раскрытия.")
+                return
+            if not apply_force_reveal(target, category):
+                send_error("Эта характеристика уже открыта.")
+                return
+            result = "{} принудительно вскрыл характеристику «{}» игрока {}: {}.".format(
+                player["nickname"],
+                PLAYER_CATEGORIES[category][0],
+                target["nickname"],
+                target["cards"][category]["value"],
+            )
+    elif effect_type == "immunity":
+        if not game["voting"]:
+            send_error("Эта карта действует только во время текущего голосования.")
+            return
+        if not require_target(neighbors_only=True):
+            return
+        game["vote_modifiers"]["immune"].add(target_id)
+        game["votes"] = {
+            voter_id: voted_target
+            for voter_id, voted_target in game["votes"].items()
+            if voted_target != target_id
+        }
+        result = "Против {} нельзя голосовать до конца раунда.".format(target["nickname"])
+    elif effect_type in {"double_vote", "mute_vote", "extra_against", "veto"}:
+        if not game["voting"]:
+            send_error("Эта карта действует только во время текущего голосования.")
+            return
+        if effect_type == "double_vote":
+            game["vote_modifiers"]["double_vote"].add(player["account_id"])
+            result = "Голос игрока {} будет считаться за два.".format(player["nickname"])
+        else:
+            if not require_target():
+                return
+            if effect_type == "mute_vote":
+                if target_id not in game["eligible_voters"]:
+                    send_error("Этот игрок не может голосовать в текущем раунде.")
+                    return
+                game["vote_modifiers"]["muted"].add(target_id)
+                game["eligible_voters"].remove(target_id)
+                game["votes"].pop(target_id, None)
+                result = "{} лишён права голоса в этом раунде.".format(target["nickname"])
+                finish_after_action = all(
+                    voter_id in game["votes"] for voter_id in game["eligible_voters"]
+                )
+            elif effect_type == "extra_against":
+                game["vote_modifiers"]["extra_against"].append(target_id)
+                result = "{} получает дополнительный голос против себя.".format(
+                    target["nickname"]
+                )
+            else:
+                game["vote_modifiers"]["veto"].add(target_id)
+                result = "Изгнание игрока {} будет отменено.".format(target["nickname"])
+    elif effect_type == "dice_steal":
+        if not require_target():
+            return
+        if target_id == player["account_id"]:
+            send_error("Выберите другого игрока.")
+            return
+        category = payload.get("category")
+        item_index = payload.get("item_index")
+        bet = payload.get("bet")
+        if (
+            not isinstance(category, str)
+            or category not in {"baggage_hands", "baggage_large"}
+            or not isinstance(bet, str)
+            or bet not in {"even", "odd"}
+        ):
+            send_error("Выберите предмет и ставку: чёт или нечёт.")
+            return
+        target_card = require_open_card(target, category)
+        if not target_card:
+            return
+        if isinstance(item_index, bool) or not isinstance(item_index, int):
+            send_error("Выберите предмет цели.")
+            return
+        target_values = stored_card_values(target_card)
+        if item_index < 0 or item_index >= len(target_values):
+            send_error("Выбранный предмет больше недоступен.")
+            return
+        roll = random.randint(1, 6)
+        rolled_parity = "even" if roll % 2 == 0 else "odd"
+        if rolled_parity == bet:
+            stolen_value = remove_card_value(target_card, item_index)
+            add_card_value(player["cards"][category], stolen_value)
+            result = "На кубике {}: ставка сыграла, {} забрал «{}» у {}.".format(
+                roll, player["nickname"], stolen_value["value"], target["nickname"]
+            )
+        else:
+            own_items = []
+            for own_category in ("baggage_hands", "baggage_large"):
+                own_card = player["cards"][own_category]
+                if own_card["is_revealed"]:
+                    own_items.extend(
+                        (own_category, index, value)
+                        for index, value in enumerate(stored_card_values(own_card))
+                    )
+            if own_items:
+                give_category, give_index, _ = secrets.choice(own_items)
+                given_item = remove_card_value(player["cards"][give_category], give_index)
+                add_card_value(target["cards"][give_category], given_item)
+                result = "На кубике {}: ставка не сыграла, {} отдал «{}» игроку {}.".format(
+                    roll, player["nickname"], given_item["value"], target["nickname"]
+                )
+            else:
+                reject_no_targets()
+                return
+    elif effect_type == "dice_health":
+        health_card = player["cards"]["health"]
+        illness = draw_for(player, "health")
+        if illness is None:
+            return
+        roll = random.randint(1, 6)
+        if roll >= 4:
+            content = {"value": "Абсолютно здоров", "description": ""}
+            set_card_values(
+                health_card,
+                [{"value": content["value"], "description": content["description"]}],
+                health_card["is_revealed"],
+            )
+            result = "На кубике {}: {} полностью излечился.".format(roll, player["nickname"])
+        else:
+            values = stored_card_values(health_card)
+            values.append({"value": illness["value"], "description": illness["description"]})
+            set_card_values(health_card, values, health_card["is_revealed"])
+            result = "На кубике {}: {} получил дополнительную болезнь{}.".format(
+                roll,
+                player["nickname"],
+                ": {}".format(illness["value"]) if health_card["is_revealed"] else "",
+            )
+    elif effect_type == "circle_shift":
+        if not is_player_category(category):
+            send_error("Выберите категорию для сдвига.")
+            return
+        participants = [
+            account_id
+            for account_id in ordered_live_player_ids()
+            if players[account_id]["cards"][category]["is_revealed"]
+        ]
+        if len(participants) < 2:
+            send_error("Для сдвига нужны хотя бы две вскрытые карты этой категории.")
+            return
+        snapshots = {
+            account_id: {
+                key: players[account_id]["cards"][category].get(key)
+                for key in ("value", "description", "values")
+            }
+            for account_id in participants
+        }
+        for index, account_id in enumerate(participants):
+            recipient_id = participants[(index + 1) % len(participants)]
+            recipient_card = players[recipient_id]["cards"][category]
+            for key, value in snapshots[account_id].items():
+                recipient_card[key] = value
+            recipient_card["is_revealed"] = True
+        result = "Вскрытые карты «{}» сдвинуты по кругу между игроками: {}.".format(
+            PLAYER_CATEGORIES[category][0],
+            ", ".join(players[account_id]["nickname"] for account_id in participants),
+        )
+    elif effect_type == "bunker_reroll_item":
+        items = game["world"]["items"] if game["world"] else []
+        source_items = game["pack_data"]["bunker_items"]
+        if not items or not source_items:
+            send_error("В бункере нет предметов для замены.")
+            return
+        item_index = random.randrange(len(items))
+        old_item = items[item_index]["value"]
+        new_item = card_content(secrets.choice(source_items))
+        items[item_index] = new_item
+        result = "Предмет «{}» заменён на «{}».".format(
+            old_item, new_item["value"]
+        )
+    elif effect_type == "bunker_add_problem":
+        problems = game["pack_data"]["bunker_problems"]
+        if not problems:
+            send_error("В выбранном паке нет проблем бункера.")
+            return
+        content = card_content(secrets.choice(problems))
+        game["active_problems"].append(
+            {
+                "id": uuid.uuid4().hex,
+                "name": content["value"],
+                "description": content["description"],
+            }
+        )
+        result = "В бункере появилась новая проблема: «{}».".format(content["value"])
     else:
         send_error("Неизвестный эффект карты.")
         return
 
-    card["used"] = True
-    card["is_revealed"] = True
-    increment_stat(player["account_id"], "actions_used")
-    broadcast_state()
-    socketio.emit(
-        "game_message",
-        {
-            "message": "{} применил карту действия к игроку {}.".format(
-                player["nickname"], target["nickname"]
-            )
-        },
-        to=ROOM,
-    )
+    complete_action(result)
+    if finish_after_action and game["voting"]:
+        finish_voting()
 
 
 @socketio.on("start_voting")
@@ -1675,6 +2341,7 @@ def start_voting():
         game["eligible_voters"] = []
         return
     game["votes"] = {}
+    game["vote_modifiers"] = empty_vote_modifiers()
     game["voting"] = True
     broadcast_state()
 
@@ -1700,6 +2367,9 @@ def vote(payload):
         or players[target_id]["eliminated"]
     ):
         send_error("Выберите другого игрока, который еще в игре.")
+        return
+    if target_id in game["vote_modifiers"]["immune"]:
+        send_error("Против этого игрока нельзя голосовать в текущем раунде.")
         return
     game["votes"][voter_id] = target_id
     increment_stat(voter_id, "votes_cast")
@@ -1734,6 +2404,7 @@ def reset_game():
                 "voting": False,
                 "eligible_voters": [],
                 "votes": {},
+                "vote_modifiers": empty_vote_modifiers(),
                 "selected_pack_id": "base",
                 "selected_pack_owner": None,
                 "selected_pack_name": "Базовый пак",

@@ -57,6 +57,8 @@ h2 { margin-bottom: 0; font-size: 19px; }
 .muted { color: var(--muted); }
 .login-panel > .muted { margin: 0 0 26px; }
 .login-form { display: grid; gap: 11px; }
+.guest-login { margin-top: 21px; padding-top: 18px; border-top: 1px solid var(--border); }
+.guest-warning { margin: 0 0 14px; color: var(--warning); font-size: 13px; line-height: 1.5; }
 .login-form label { margin-top: 4px; color: #cbd6e3; font-size: 13px; font-weight: 600; }
 input { width: 100%; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; outline: none; color: var(--text); background: #0c1420; }
 input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(85, 214, 165, .11); }
@@ -187,6 +189,12 @@ textarea { resize: vertical; font: 12px/1.55 Consolas, "Courier New", monospace;
 .count-badge { display: inline-grid; min-width: 23px; height: 23px; padding: 0 6px; place-items: center; border-radius: 99px; color: var(--accent); background: var(--accent-dark); font: 700 12px "DM Sans", sans-serif; }
 .status-badge { padding: 6px 10px; border-radius: 99px; color: var(--accent); background: var(--accent-dark); font-size: 12px; font-weight: 700; }
 .status-badge.eliminated { color: #a7afba; background: #303844; }
+.status-badge.guest-status, .tag.guest { color: var(--warning); background: #382f1b; }
+.my-status-tags { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
+.action-cards-help { max-width: 100%; margin-top: 12px; }
+.action-cards-help summary { color: var(--muted); cursor: pointer; font-size: 12px; }
+.action-cards-hint { max-width: 100%; margin: 8px 0 0; white-space: normal; word-wrap: break-word; overflow-wrap: break-word; }
+.action-cards-warning { grid-column: 1 / -1; color: var(--warning); }
 .my-cards-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; }
 .players-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(390px, 1fr)); gap: 16px; }
 .my-card, .player-card { min-width: 0; padding: 15px; border: 1px solid var(--border); border-radius: 12px; background: #101927; }
@@ -194,6 +202,7 @@ textarea { resize: vertical; font: 12px/1.55 Consolas, "Courier New", monospace;
 .card-label { color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
 .card-value { flex: 1; color: #e6edf5; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; }
 .card-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.action-card-status { flex-basis: 100%; line-height: 1.4; }
 .card-actions .button { min-height: 33px; padding: 6px 9px; font-size: 11px; }
 .player-card { padding: 20px; transition: opacity .2s, border-color .2s; }
 .player-card.eliminated { border-color: #343c48; opacity: .52; }
