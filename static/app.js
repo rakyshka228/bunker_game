@@ -2,6 +2,7 @@
 
 const socket = io();
 const authPanel = document.getElementById("auth-panel");
+const hubPanel = document.getElementById("hub-panel");
 const gamePanel = document.getElementById("game-panel");
 const hostPanel = document.getElementById("host-panel");
 const myCards = document.getElementById("my-cards");
@@ -11,6 +12,9 @@ const toast = document.getElementById("toast");
 const authError = document.getElementById("auth-error");
 const packEditor = document.getElementById("pack-editor");
 const profileModal = document.getElementById("profile-modal");
+const settingsModal = document.getElementById("settings-modal");
+document.body.appendChild(profileModal);
+document.body.appendChild(settingsModal);
 const own = {
   id: null,
   nickname: "",
@@ -50,17 +54,120 @@ const emptyPack = {
 };
 
 const actionCategories = {
-  profession: "Профессия",
-  health: "Здоровье",
   biology: "Биология",
   body_build: "Телосложение",
+  health: "Здоровье",
+  profession: "Профессия",
   hobby: "Хобби",
-  phobia: "Фобия",
   human_trait: "Человеческая черта",
-  baggage_hands: "Предмет в руках",
-  baggage_large: "Крупный багаж",
+  phobia: "Фобия",
+  baggage_hands: "Багаж в руках",
+  baggage_large: "Крупный инвентарь",
   fact: "Факт"
 };
+const playerCategoryOrder = Object.keys(actionCategories);
+let currentRoomCode = null;
+let playerView = localStorage.getItem("bunker_player_view") === "table" ? "table" : "cards";
+
+const themeDefaults = {
+  dark:   { background: "#0b111b", surface: "#121b29", raised: "#182436", text: "#edf3fa", accent: "#55d6a5", border: "#26364b" },
+  light:  { background: "#edf2f7", surface: "#ffffff", raised: "#e3eaf2", text: "#172334", accent: "#16865f", border: "#c8d3df" },
+  purple: { background: "#130f1c", surface: "#21192e", raised: "#30233f", text: "#f3eafa", accent: "#c28aff", border: "#4b385e" },
+  forest: { background: "#0d1713", surface: "#14241c", raised: "#203629", text: "#eaf4ec", accent: "#8bd49a", border: "#31513d" }
+};
+const themeStorageKey = "bunker_theme_settings";
+const themeColorIds = {
+  background: "theme-background",
+  surface: "theme-surface",
+  raised: "theme-raised",
+  text: "theme-text",
+  accent: "theme-accent",
+  border: "theme-border"
+};
+
+function validHexColor(value) {
+  return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value);
+}
+
+function applyThemeColors(colors, themeName = "custom") {
+  const root = document.documentElement;
+  Object.entries(themeColorIds).forEach(([key, id]) => {
+    const value = colors[key];
+    if (validHexColor(value)) {
+      root.style.setProperty(`--${key === "raised" ? "surface-raised" : key}`, value);
+      const picker = document.getElementById(id);
+      if (picker) picker.value = value;
+    }
+  });
+  root.dataset.theme = themeName;
+  const themeColor = document.querySelector('meta[name="theme-color"]');
+  if (themeColor && validHexColor(colors.background)) themeColor.content = colors.background;
+}
+
+function saveTheme(themeName, colors) {
+  localStorage.setItem(themeStorageKey, JSON.stringify({ theme: themeName, colors }));
+  const status = document.getElementById("theme-save-status");
+  if (status) status.textContent = "Оформление сохранено";
+}
+
+function loadTheme() {
+  let saved = null;
+  try {
+    saved = JSON.parse(localStorage.getItem(themeStorageKey) || "null");
+  } catch (_) {
+    saved = null;
+  }
+  const themeName = saved && ["dark", "light", "purple", "forest", "custom"].includes(saved.theme)
+    ? saved.theme : "dark";
+  const colors = saved && saved.colors ? saved.colors : themeDefaults[themeName];
+  applyThemeColors(colors, themeName);
+  const preset = document.getElementById("theme-preset");
+  if (preset) preset.value = themeName;
+}
+
+function selectTheme(themeName) {
+  const colors = themeDefaults[themeName];
+  if (!colors) return;
+  applyThemeColors(colors, themeName);
+  saveTheme(themeName, colors);
+  const preset = document.getElementById("theme-preset");
+  if (preset) preset.value = themeName;
+}
+
+function initThemeSettings() {
+  loadTheme();
+  const preset = document.getElementById("theme-preset");
+  if (preset) {
+    preset.addEventListener("change", () => {
+      if (themeDefaults[preset.value]) {
+        selectTheme(preset.value);
+      } else {
+        document.documentElement.dataset.theme = "custom";
+        const colors = Object.fromEntries(
+          Object.entries(themeColorIds).map(([key, id]) => [key, document.getElementById(id).value])
+        );
+        saveTheme("custom", colors);
+      }
+    });
+  }
+  Object.entries(themeColorIds).forEach(([key, id]) => {
+    const picker = document.getElementById(id);
+    if (!picker) return;
+    picker.addEventListener("input", () => {
+      document.documentElement.dataset.theme = "custom";
+      if (preset) preset.value = "custom";
+      const property = key === "raised" ? "surface-raised" : key;
+      document.documentElement.style.setProperty(`--${property}`, picker.value);
+      const colors = Object.fromEntries(
+        Object.entries(themeColorIds).map(([name, pickerId]) => [name, document.getElementById(pickerId).value])
+      );
+      saveTheme("custom", colors);
+    });
+  });
+  document.getElementById("reset-theme")?.addEventListener("click", () => selectTheme("dark"));
+}
+
+initThemeSettings();
 
 const tooltipText = {
   "login-email": "Почта, подтвержденная при регистрации.",
@@ -93,7 +200,9 @@ function showToast(message, isError) {
 
 function showAuth(view) {
   authPanel.classList.remove("hidden");
+  hubPanel.classList.add("hidden");
   gamePanel.classList.add("hidden");
+  document.getElementById("header-account").classList.add("hidden");
   document.getElementById("auth-login").classList.toggle("hidden", view !== "login");
   document.getElementById("auth-register").classList.toggle("hidden", view !== "register");
   document.getElementById("auth-verification").classList.toggle("hidden", view !== "verify");
@@ -135,6 +244,25 @@ function renderList(elementId, values, emptyText) {
   });
 }
 
+function renderBunkerItems(values) {
+  const list = document.getElementById("bunker-items");
+  list.replaceChildren();
+  if (!values || values.length === 0) {
+    addText(list, "li", "muted", "Появятся после старта");
+    return;
+  }
+  values.forEach((entry) => {
+    const item = addText(list, "li", "bunker-item", "");
+    const name = addText(
+      item,
+      "span",
+      "bunker-item-name",
+      typeof entry === "string" ? entry : entry.value
+    );
+    if (typeof entry !== "string") setTooltip(name, entry.description);
+  });
+}
+
 function setTooltip(element, description) {
   if (typeof description !== "string" || !description.trim()) {
     delete element.dataset.tooltip;
@@ -150,6 +278,15 @@ function setTooltip(element, description) {
   configureTooltipPlacement(element);
   element.addEventListener("mouseenter", () => configureTooltipPlacement(element));
   element.addEventListener("focus", () => configureTooltipPlacement(element));
+  element.addEventListener("click", (event) => {
+    if (!window.matchMedia("(max-width: 768px)").matches) return;
+    event.stopPropagation();
+    configureTooltipPlacement(element);
+    document.querySelectorAll(".tooltip-open").forEach((openElement) => {
+      if (openElement !== element) openElement.classList.remove("tooltip-open");
+    });
+    element.classList.toggle("tooltip-open");
+  });
 }
 
 function configureTooltipPlacement(element) {
@@ -158,6 +295,18 @@ function configureTooltipPlacement(element) {
   const estimatedTooltipWidth = Math.min(340, window.innerWidth - 20);
   const fitsRight = rect.left + estimatedTooltipWidth <= window.innerWidth - 10;
   element.classList.toggle("tooltip-align-right", !fitsRight);
+  if (element.closest(".player-table-cell")) {
+    const width = Math.min(340, window.innerWidth - 24);
+    const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
+    const charactersPerLine = Math.max(24, Math.floor(width / 8));
+    const lineCount = Math.ceil((element.dataset.tooltip || "").length / charactersPerLine);
+    const height = Math.min(window.innerHeight - 24, Math.max(52, lineCount * 20 + 24));
+    const top = rect.bottom + height + 8 <= window.innerHeight - 12
+      ? rect.bottom + 8
+      : Math.max(12, rect.top - height - 8);
+    element.style.setProperty("--tooltip-left", `${left}px`);
+    element.style.setProperty("--tooltip-top", `${top}px`);
+  }
 }
 
 function formatTime(seconds) {
@@ -173,11 +322,20 @@ function formatTime(seconds) {
 function renderAccount() {
   if (!account) return;
   document.getElementById("account-nickname").textContent = account.nickname;
+  document.getElementById("header-nickname").textContent = account.nickname;
+  document.getElementById("header-avatar").textContent = account.nickname.slice(0, 1).toUpperCase();
   document.getElementById("account-email").textContent = account.is_guest
     ? "Гостевой вход — профиль и статистика не сохраняются"
     : account.email;
+  document.getElementById("header-account").classList.remove("hidden");
   document.getElementById("open-own-profile").classList.toggle("hidden", account.is_guest);
   document.getElementById("new-pack").classList.toggle("hidden", account.is_guest);
+  document.getElementById("hub-games").textContent = account.stats
+    ? String(account.stats.games_played)
+    : "—";
+  document.getElementById("hub-wins").textContent = account.stats
+    ? String(account.stats.games_won === undefined ? "—" : account.stats.games_won)
+    : "—";
   if (!account.is_guest && viewingProfileId === account.id) {
     renderProfileStats(account.stats);
   }
@@ -263,7 +421,7 @@ function renderWorld() {
       }
     });
   }
-  renderList("bunker-items", world && world.items, "Появятся после старта");
+  renderBunkerItems(world && world.items);
   const food = document.getElementById("bunker-food");
   food.replaceChildren();
   if (!world) {
@@ -584,7 +742,12 @@ function createActionControls(card, container) {
     return result;
   }
 
-  return { ready, readinessMessage, payload };
+  return {
+    inputs: Object.values(controls),
+    ready,
+    readinessMessage,
+    payload
+  };
 }
 
 function heightTooltip(age, height) {
@@ -607,7 +770,13 @@ function getCardAge(cards) {
 function applyHeightTooltip(element, cards) {
   const match = String(element.textContent).match(/Рост:\s*(\d+)\s*см/);
   const age = getCardAge(cards);
-  if (match && age !== null) setTooltip(element, heightTooltip(age, Number(match[1])));
+  if (!match || age === null) return;
+  const bodyBuild = cards.find((card) => card.key === "body_build");
+  const description = bodyBuild && bodyBuild.description
+    ? `Телосложение: ${bodyBuild.description}`
+    : "";
+  const height = `Рост: ${heightTooltip(age, Number(match[1]))}`;
+  setTooltip(element, [description, height].filter(Boolean).join("\n"));
 }
 
 function renderMyCards() {
@@ -672,7 +841,7 @@ function renderMyCards() {
         actionStatus.textContent = statusMessage;
         actionStatus.classList.toggle("hidden", !statusMessage);
       };
-      Object.values(controls).forEach((control) => {
+      controls.inputs.forEach((control) => {
         control.addEventListener("change", updateUseButton);
       });
       updateUseButton();
@@ -705,19 +874,23 @@ function renderMyCards() {
 }
 
 function renderAdminPlayerSelect() {
-  const select = document.getElementById("admin-player");
-  const previous = select.value;
-  select.replaceChildren();
   if (!publicState) return;
-  publicState.players.forEach((player) => {
-    addOption(select, player.id, `${player.nickname}${player.eliminated ? " (изгнан)" : ""}`);
-  });
-  if ([...select.options].some((option) => option.value === previous)) {
-    select.value = previous;
-  }
-  ["transfer-source", "transfer-target"].forEach((id) => {
+  [
+    "replace-player",
+    "skill-player",
+    "health-player",
+    "gender-player",
+    "swap-source",
+    "swap-target",
+    "transfer-source",
+    "transfer-target",
+    "item-player",
+    "vote-player",
+    "new-host"
+  ].forEach((id) => {
     const transferSelect = document.getElementById(id);
-    const transferPrevious = transferSelect.value;
+    if (!transferSelect) return;
+    const previous = transferSelect.value;
     transferSelect.replaceChildren();
     publicState.players.forEach((player) => {
       addOption(
@@ -726,8 +899,8 @@ function renderAdminPlayerSelect() {
         `${player.nickname}${player.eliminated ? " (изгнан)" : ""}`
       );
     });
-    if ([...transferSelect.options].some((option) => option.value === transferPrevious)) {
-      transferSelect.value = transferPrevious;
+    if ([...transferSelect.options].some((option) => option.value === previous)) {
+      transferSelect.value = previous;
     }
   });
 }
@@ -741,81 +914,22 @@ function renderPlayers() {
     ? `Голосование: ${publicState.votes_cast} / ${publicState.eligible_count} проголосовали`
     : "";
   playersList.replaceChildren();
-
-  publicState.players.forEach((player) => {
-    const card = addText(
-      playersList,
-      "article",
-      `player-card${player.eliminated ? " eliminated" : ""}${player.connected ? "" : " offline"}`,
-      ""
-    );
-    const header = addText(card, "div", "player-card-header", "");
-    const profileLink = addText(header, "button", "player-name player-profile-link", player.nickname);
-    profileLink.type = "button";
-    profileLink.disabled = player.is_guest;
-    if (!player.is_guest) {
-      profileLink.addEventListener("click", () => openProfile(player.id));
-    }
-    const tags = addText(header, "div", "player-tags", "");
-    if (player.is_host) addText(tags, "span", "tag host", "Ведущий");
-    if (player.is_guest) addText(tags, "span", "tag guest", "Не зарегистрирован");
-    if (!player.connected) addText(tags, "span", "tag", "Не в сети");
-    const modifiers = publicState.vote_modifiers || {};
-    if (publicState.voting && (modifiers.double_vote || []).includes(player.id)) {
-      addText(tags, "span", "tag host", "2 голоса");
-    }
-    if (publicState.voting && (modifiers.muted || []).includes(player.id)) {
-      addText(tags, "span", "tag out", "Без голоса");
-    }
-    if (publicState.voting && (modifiers.extra_against || []).includes(player.id)) {
-      addText(tags, "span", "tag out", "+1 против");
-    }
-    if (publicState.voting && (modifiers.immune || []).includes(player.id)) {
-      addText(tags, "span", "tag host", "Иммунитет");
-    }
-    if (publicState.voting && (modifiers.veto || []).includes(player.id)) {
-      addText(tags, "span", "tag host", "Вето");
-    }
-    addText(
-      tags,
-      "span",
-      `tag${player.eliminated ? " out" : ""}`,
-      player.eliminated ? "Изгнан" : "В игре"
-    );
-
-    const cardRows = addText(card, "div", "player-cards", "");
-    player.cards.forEach((item) => {
-      const row = addText(cardRows, "div", "player-card-row", "");
-      addText(row, "span", "label", item.label);
-      const value = addText(
-        row,
-        "span",
-        `value${item.is_revealed ? "" : " hidden-value"}`,
-        item.value
-      );
-      if (item.is_revealed) {
-        setTooltip(value, item.description);
-        if (item.key === "body_build") {
-          applyHeightTooltip(value, player.cards);
-        }
-      }
-    });
-
-    const canTarget = publicState.voting
-      && own.canVote
-      && !player.eliminated
-      && player.id !== own.id
-      && !(modifiers.immune || []).includes(player.id);
-    if (canTarget) {
-      const voteButton = addText(card, "button", "button button-secondary vote-button", "Голосовать против");
-      voteButton.type = "button";
-      voteButton.addEventListener("click", () => socket.emit("vote", { target_id: player.id }));
-    } else if (publicState.voting && own.myVote === player.id) {
-      addText(card, "div", "voting-status muted", "Ваш голос");
-    }
-  });
+  playersList.classList.toggle("players-list-table", playerView === "table");
+  if (playerView === "table") {
+    const header = addText(playersList, "div", "player-table-header", "");
+    addText(header, "span", "player-table-profile-heading", "Игрок");
+    playerCategoryOrder.forEach((key) => addText(header, "span", "", actionCategories[key]));
+    publicState.players.forEach((player, index) => renderPlayerTableRow(player, index));
+  } else {
+    publicState.players.forEach((player) => renderPlayerCard(player));
+  }
 
   renderAdminPlayerSelect();
+  document.getElementById("admin-capacity-value").textContent = String(
+    publicState.configured_capacity === null
+      ? publicState.capacity
+      : publicState.configured_capacity
+  );
   document.getElementById("start-game").disabled = publicState.started
     || publicState.players.length < 2
     || publicState.players.length > 15;
@@ -823,6 +937,138 @@ function renderPlayers() {
     !publicState.started || publicState.voting || aliveCount < 2;
   document.getElementById("finish-voting").disabled = !publicState.voting;
   document.getElementById("reset-game").disabled = !publicState.started;
+}
+
+function renderPlayerTags(parent, player) {
+  const tags = addText(parent, "div", "player-tags", "");
+  if (player.is_host) addText(tags, "span", "tag host", "Ведущий");
+  if (player.is_guest) addText(tags, "span", "tag guest", "Не зарегистрирован");
+  if (!player.connected) addText(tags, "span", "tag", "Не в сети");
+  const modifiers = publicState.vote_modifiers || {};
+  if (publicState.voting && (modifiers.double_vote || []).includes(player.id)) {
+    addText(tags, "span", "tag host", "2 голоса");
+  }
+  if (publicState.voting && (modifiers.muted || []).includes(player.id)) {
+    addText(tags, "span", "tag out", "Без голоса");
+  }
+  if (publicState.voting && (modifiers.extra_against || []).includes(player.id)) {
+    addText(tags, "span", "tag out", "+1 против");
+  }
+  if (publicState.voting && (modifiers.immune || []).includes(player.id)) {
+    addText(tags, "span", "tag host", "Иммунитет");
+  }
+  if (publicState.voting && (modifiers.veto || []).includes(player.id)) {
+    addText(tags, "span", "tag host", "Вето");
+  }
+  addText(
+    tags,
+    "span",
+    `tag${player.eliminated ? " out" : ""}`,
+    player.eliminated ? "Изгнан" : "В игре"
+  );
+}
+
+function renderPlayerVoteControl(parent, player) {
+  const modifiers = publicState.vote_modifiers || {};
+  const canTarget = publicState.voting
+    && own.canVote
+    && !player.eliminated
+    && player.id !== own.id
+    && !(modifiers.immune || []).includes(player.id);
+  if (canTarget) {
+    const voteButton = addText(parent, "button", "button button-secondary vote-button", "Голосовать против");
+    voteButton.type = "button";
+    voteButton.addEventListener("click", () => socket.emit("vote", { target_id: player.id }));
+  } else if (publicState.voting && own.myVote === player.id) {
+    addText(parent, "div", "voting-status muted", "Ваш голос");
+  }
+}
+
+function renderAdminExpelControl(parent, player) {
+  if (!own.isHost || !publicState.started || player.eliminated) return;
+  const button = addText(parent, "button", "button button-danger admin-expel-button", "Изгнать вручную");
+  button.type = "button";
+  button.addEventListener("click", () => {
+    socket.emit("admin_expel_player", { player_id: player.id });
+  });
+}
+
+function createPlayerProfile(parent, player, index) {
+  const profile = addText(parent, "div", "player-table-profile", "");
+  addText(profile, "span", "player-table-number", String(index + 1));
+  addText(profile, "span", "profile-avatar", player.nickname.slice(0, 1).toUpperCase());
+  const identity = addText(profile, "div", "player-table-identity", "");
+  const profileLink = addText(identity, "button", "player-name player-profile-link", player.nickname);
+  profileLink.type = "button";
+  profileLink.disabled = player.is_guest;
+  if (!player.is_guest) profileLink.addEventListener("click", () => openProfile(player.id));
+  addText(identity, "span", `tag${player.is_host ? " host" : ""}`, player.is_host ? "Ведущий" : "Пользователь");
+  if (player.is_guest) addText(identity, "span", "tag guest", "Не зарегистрирован");
+  renderPlayerVoteControl(identity, player);
+  renderAdminExpelControl(identity, player);
+  return profile;
+}
+
+function renderPlayerCard(player) {
+  const card = addText(
+    playersList,
+    "article",
+    `player-card${player.eliminated ? " eliminated" : ""}${player.connected ? "" : " offline"}`,
+    ""
+  );
+  const header = addText(card, "div", "player-card-header", "");
+  const profileLink = addText(header, "button", "player-name player-profile-link", player.nickname);
+  profileLink.type = "button";
+  profileLink.disabled = player.is_guest;
+  if (!player.is_guest) profileLink.addEventListener("click", () => openProfile(player.id));
+  renderPlayerTags(header, player);
+  renderAdminExpelControl(header, player);
+  const cardRows = addText(card, "div", "player-cards", "");
+  const cards = [...player.cards].sort((a, b) => {
+    const aIndex = playerCategoryOrder.indexOf(a.key);
+    const bIndex = playerCategoryOrder.indexOf(b.key);
+    return (aIndex < 0 ? playerCategoryOrder.length : aIndex)
+      - (bIndex < 0 ? playerCategoryOrder.length : bIndex);
+  });
+  cards.forEach((item) => {
+    const row = addText(cardRows, "div", "player-card-row", "");
+    addText(row, "span", "label", item.label);
+    const value = addText(
+      row,
+      "span",
+      `value${item.is_revealed ? "" : " hidden-value"}`,
+      item.is_revealed ? item.value : "Не открыта"
+    );
+    if (item.is_revealed) {
+      setTooltip(value, item.description);
+      if (item.key === "body_build") applyHeightTooltip(value, player.cards);
+    }
+  });
+  renderPlayerVoteControl(card, player);
+}
+
+function renderPlayerTableRow(player, index) {
+  const row = addText(
+    playersList,
+    "article",
+    `player-table-row${player.eliminated ? " eliminated" : ""}${player.connected ? "" : " offline"}`,
+    ""
+  );
+  createPlayerProfile(row, player, index);
+  playerCategoryOrder.forEach((key) => {
+    const cell = addText(row, "div", "player-table-cell", "");
+    const item = player.cards.find((card) => card.key === key);
+    const value = addText(
+      cell,
+      "span",
+      item && item.is_revealed ? "value" : "value hidden-value",
+      item && item.is_revealed ? item.value : "—"
+    );
+    if (item && item.is_revealed) {
+      setTooltip(value, item.description);
+      if (key === "body_build") applyHeightTooltip(value, player.cards);
+    }
+  });
 }
 
 function renderAll() {
@@ -845,6 +1091,69 @@ function renderPackEditor(data) {
 function updateAccountData(data) {
   account = data;
   renderAccount();
+}
+
+function showHub() {
+  authPanel.classList.add("hidden");
+  gamePanel.classList.add("hidden");
+  hubPanel.classList.remove("hidden");
+  document.getElementById("header-account").classList.toggle("hidden", !account);
+  currentRoomCode = null;
+  document.getElementById("current-room-code").textContent = "—";
+  socket.emit("list_rooms");
+}
+
+function showRoom(code) {
+  authPanel.classList.add("hidden");
+  hubPanel.classList.add("hidden");
+  gamePanel.classList.remove("hidden");
+  document.getElementById("header-account").classList.remove("hidden");
+  currentRoomCode = code || currentRoomCode;
+  document.getElementById("current-room-code").textContent = currentRoomCode || "—";
+}
+
+function closeHostPanel() {
+  hostPanel.classList.remove("drawer-open");
+  document.getElementById("host-panel-backdrop").classList.add("hidden");
+}
+
+function openHostPanel() {
+  if (!own.isHost) return;
+  hostPanel.classList.remove("hidden");
+  hostPanel.classList.add("drawer-open");
+  document.getElementById("host-panel-backdrop").classList.remove("hidden");
+}
+
+function renderHubRooms(data) {
+  const list = document.getElementById("active-rooms");
+  list.replaceChildren();
+  const roomList = data && Array.isArray(data.rooms) ? data.rooms : [];
+  if (!roomList.length) {
+    addText(list, "p", "muted", "Пока нет активных комнат. Создайте первую.");
+    return;
+  }
+  roomList.forEach((room) => {
+    const item = addText(list, "article", "active-room", "");
+    const details = addText(item, "div", "active-room-details", "");
+    addText(details, "strong", "", `Комната ${room.code}`);
+    addText(
+      details,
+      "span",
+      "muted",
+      `Ведущий: ${room.host} · Игроков: ${room.players_count}/15${room.started ? " · Игра началась" : ""}`
+    );
+    const join = addText(
+      item,
+      "button",
+      "button button-secondary",
+      room.started ? "Игра началась" : "Присоединиться"
+    );
+    join.type = "button";
+    join.disabled = !room.can_join;
+    join.addEventListener("click", () => {
+      socket.emit("join_game_room", { code: room.code });
+    });
+  });
 }
 
 socket.on("connect", () => {
@@ -888,14 +1197,41 @@ socket.on("authenticated", (data) => {
   account = data.account;
   authError.classList.add("hidden");
   authPanel.classList.add("hidden");
-  gamePanel.classList.remove("hidden");
+  hubPanel.classList.remove("hidden");
+  gamePanel.classList.add("hidden");
   hostPanel.classList.toggle("hidden", !own.isHost);
   renderAccount();
-  renderAll();
+  showHub();
 });
 
 socket.on("account_data", updateAccountData);
 socket.on("profile_data", renderProfile);
+socket.on("hub_state", renderHubRooms);
+socket.on("room_joined", (data) => {
+  showRoom(data.code);
+});
+socket.on("room_left", () => {
+  publicState = null;
+  own.cards = [];
+  own.isHost = false;
+  own.eliminated = false;
+  hostPanel.classList.add("hidden");
+  document.getElementById("host-panel-button").classList.add("hidden");
+  closeHostPanel();
+  showHub();
+});
+socket.on("logged_out", () => {
+  localStorage.removeItem("bunker_session");
+  localStorage.removeItem("bunker_guest_session");
+  account = null;
+  publicState = null;
+  own.id = null;
+  own.nickname = "";
+  document.getElementById("header-account").classList.add("hidden");
+  document.getElementById("host-panel-button").classList.add("hidden");
+  closeHostPanel();
+  showAuth("login");
+});
 
 socket.on("auth_error", (data) => {
   if (restoringSession) {
@@ -933,6 +1269,8 @@ socket.on("private_state", (state) => {
   own.myVote = state.my_vote;
   own.canVote = state.can_vote;
   hostPanel.classList.toggle("hidden", !own.isHost);
+  document.getElementById("host-panel-button").classList.toggle("hidden", !own.isHost);
+  if (!own.isHost) closeHostPanel();
   renderPlayers();
   renderMyCards();
 });
@@ -982,10 +1320,72 @@ document.getElementById("verify-form").addEventListener("submit", (event) => {
 });
 
 document.getElementById("logout").addEventListener("click", () => {
-  localStorage.removeItem("bunker_session");
-  localStorage.removeItem("bunker_guest_session");
   socket.emit("logout");
-  window.setTimeout(() => window.location.reload(), 150);
+});
+
+document.getElementById("create-room").addEventListener("click", () => {
+  socket.emit("create_room");
+});
+document.getElementById("join-room-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  socket.emit("join_game_room", { code: document.getElementById("room-code").value });
+});
+document.getElementById("refresh-rooms").addEventListener("click", () => {
+  socket.emit("list_rooms");
+});
+document.getElementById("leave-room").addEventListener("click", () => {
+  socket.emit("leave_game_room");
+});
+
+document.querySelectorAll("[data-password-toggle]").forEach((button) => {
+  button.addEventListener("click", () => {
+    const input = document.getElementById(button.dataset.passwordToggle);
+    const showing = input.type === "password";
+    input.type = showing ? "text" : "password";
+    button.setAttribute("aria-label", showing ? "Скрыть пароль" : "Показать пароль");
+  });
+});
+
+document.querySelectorAll(".help-badge").forEach((badge) => {
+  badge.addEventListener("click", (event) => {
+    if (!window.matchMedia("(max-width: 768px)").matches) return;
+    event.stopPropagation();
+    document.querySelectorAll(".tooltip-open").forEach((openElement) => {
+      if (openElement !== badge) openElement.classList.remove("tooltip-open");
+    });
+    badge.classList.toggle("tooltip-open");
+  });
+});
+
+document.getElementById("settings-button").addEventListener("click", () => {
+  settingsModal.classList.remove("hidden");
+});
+document.getElementById("host-panel-button").addEventListener("click", openHostPanel);
+document.getElementById("close-host-panel").addEventListener("click", closeHostPanel);
+document.getElementById("host-panel-backdrop").addEventListener("click", closeHostPanel);
+document.getElementById("close-settings").addEventListener("click", () => {
+  settingsModal.classList.add("hidden");
+});
+settingsModal.addEventListener("click", (event) => {
+  if (event.target === settingsModal) settingsModal.classList.add("hidden");
+});
+document.querySelectorAll('input[name="player-view"]').forEach((input) => {
+  input.checked = input.value === playerView;
+  input.addEventListener("change", () => {
+    if (!input.checked) return;
+    playerView = input.value;
+    localStorage.setItem("bunker_player_view", playerView);
+    renderPlayers();
+  });
+});
+
+document.addEventListener("click", (event) => {
+  if (window.matchMedia("(max-width: 768px)").matches
+      && !event.target.closest(".tooltip-trigger, .help-badge")) {
+    document.querySelectorAll(".tooltip-open").forEach((element) => {
+      element.classList.remove("tooltip-open");
+    });
+  }
 });
 
 document.getElementById("open-own-profile").addEventListener("click", () => {
@@ -998,6 +1398,9 @@ profileModal.addEventListener("click", (event) => {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !profileModal.classList.contains("hidden")) {
     closeProfile();
+  }
+  if (event.key === "Escape") {
+    closeHostPanel();
   }
 });
 document.getElementById("save-profile").addEventListener("click", () => {
@@ -1058,12 +1461,79 @@ document.getElementById("start-timer").addEventListener("click", () => {
 document.getElementById("stop-timer").addEventListener("click", () => socket.emit("admin_stop_timer"));
 document.getElementById("roll-d6").addEventListener("click", () => socket.emit("admin_roll_dice", { sides: 6 }));
 document.getElementById("roll-d20").addEventListener("click", () => socket.emit("admin_roll_dice", { sides: 20 }));
-document.getElementById("change-card").addEventListener("click", () => {
-  socket.emit("admin_change_card", {
-    player_id: document.getElementById("admin-player").value,
-    category: document.getElementById("admin-category").value,
-    mode: document.getElementById("admin-add-mode").value,
-    manual_value: document.getElementById("admin-add-value").value
+document.getElementById("capacity-minus").addEventListener("click", () => {
+  socket.emit("admin_adjust_capacity", { delta: -1 });
+});
+document.getElementById("capacity-plus").addEventListener("click", () => {
+  socket.emit("admin_adjust_capacity", { delta: 1 });
+});
+document.getElementById("replace-card").addEventListener("click", () => {
+  socket.emit("admin_replace_card", {
+    player_id: document.getElementById("replace-player").value,
+    category: document.getElementById("replace-category").value,
+    mode: document.getElementById("replace-mode").value,
+    value: document.getElementById("replace-value").value
+  });
+});
+document.getElementById("set-skill-rank").addEventListener("click", () => {
+  socket.emit("admin_set_skill_rank", {
+    player_id: document.getElementById("skill-player").value,
+    category: document.getElementById("skill-category").value,
+    rank: document.getElementById("skill-rank").value
+  });
+});
+document.getElementById("edit-health").addEventListener("click", () => {
+  socket.emit("admin_edit_health", {
+    player_id: document.getElementById("health-player").value,
+    operation: document.getElementById("health-operation").value,
+    severity: document.getElementById("health-severity").value,
+    value: document.getElementById("health-value").value
+  });
+});
+document.getElementById("toggle-gender").addEventListener("click", () => {
+  socket.emit("admin_toggle_gender", {
+    player_id: document.getElementById("gender-player").value
+  });
+});
+document.getElementById("swap-cards").addEventListener("click", () => {
+  socket.emit("admin_swap_cards", {
+    source_id: document.getElementById("swap-source").value,
+    target_id: document.getElementById("swap-target").value,
+    category: document.getElementById("swap-category").value
+  });
+});
+document.getElementById("add-card-item").addEventListener("click", () => {
+  socket.emit("admin_add_card_item", {
+    player_id: document.getElementById("item-player").value,
+    category: document.getElementById("item-category").value,
+    value: document.getElementById("item-value").value
+  });
+});
+document.getElementById("remove-card-item").addEventListener("click", () => {
+  socket.emit("admin_remove_card_item", {
+    player_id: document.getElementById("item-player").value,
+    category: document.getElementById("item-category").value,
+    index: document.getElementById("remove-index").value
+  });
+});
+document.getElementById("apply-vote-operation").addEventListener("click", () => {
+  socket.emit("admin_vote_modifier", {
+    player_id: document.getElementById("vote-player").value,
+    operation: document.getElementById("vote-operation").value
+  });
+});
+document.getElementById("edit-bunker").addEventListener("click", () => {
+  socket.emit("admin_edit_bunker", {
+    kind: document.getElementById("bunker-kind").value,
+    operation: document.getElementById("bunker-operation").value,
+    index: document.getElementById("bunker-index").value,
+    value: document.getElementById("bunker-value").value,
+    description: document.getElementById("bunker-description").value
+  });
+});
+document.getElementById("set-host").addEventListener("click", () => {
+  socket.emit("admin_set_host", {
+    player_id: document.getElementById("new-host").value
   });
 });
 document.getElementById("transfer-card").addEventListener("click", () => {

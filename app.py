@@ -12,12 +12,14 @@ import ssl
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 from email.message import EmailMessage
 from pathlib import Path
 
-from flask import Flask, render_template, request
-from flask_socketio import SocketIO, emit, join_room
+from flask import Flask, has_request_context, render_template, request
+from flask_socketio import SocketIO, emit, join_room as enter_socket_room, leave_room
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from storage import database, initialize
@@ -25,7 +27,6 @@ from storage import database, initialize
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
-ROOM = "bunker-game"
 MAX_PLAYERS = 15
 BIOLOGY_AGE_MIN = 6
 BIOLOGY_AGE_MAX = 100
@@ -36,7 +37,7 @@ DURATION_YEARS_MAX = 5
 DURATION_MONTHS_MIN = 0
 DURATION_MONTHS_MAX = 11
 DURATION_DAYS_MIN = 1
-DURATION_DAYS_MAX = 364
+DURATION_DAYS_MAX = 30
 EMPTY_DATA_TEXT = "Данные не заполнены (проверьте {filename})"
 PACK_FILES = {
     "catastrophes": "catastrophes.json",
@@ -57,13 +58,13 @@ PACK_FILES = {
     "events": "events.json",
 }
 PLAYER_CATEGORIES = {
-    "profession": ("Профессия", "professions"),
-    "health": ("Здоровье", "health"),
     "biology": ("Биология", "biology"),
     "body_build": ("Телосложение", "body_build"),
+    "health": ("Здоровье", "health"),
+    "profession": ("Профессия", "professions"),
     "hobby": ("Хобби", "hobbies"),
-    "phobia": ("Фобия", "phobias"),
     "human_trait": ("Человеческая черта", "human_traits"),
+    "phobia": ("Фобия", "phobias"),
     "baggage_hands": ("Багаж в руках", "baggage"),
     "baggage_large": ("Крупный инвентарь", "baggage"),
     "fact": ("Факт", "facts"),
@@ -108,40 +109,118 @@ initialize()
 state_lock = threading.RLock()
 players = {}
 socket_users = {}
+socket_identities = {}
 guest_sessions = {}
-game = {
-    "started": False,
-    "world": None,
-    "player_order": [],
-    "voting": False,
-    "eligible_voters": [],
-    "votes": {},
-    "vote_modifiers": {
-        "double_vote": set(),
-        "muted": set(),
-        "extra_against": [],
-        "immune": set(),
-        "veto": set(),
-    },
-    "selected_pack_id": "base",
-    "selected_pack_owner": None,
-    "selected_pack_name": "Базовый пак",
-    "pack_data": None,
-    "capacity": 0,
-    "occupants": [],
-    "active_problems": [],
-    "event_log": [],
-    "timer": None,
-    "timer_version": 0,
-    "last_die": None,
-}
+rooms = {}
+room_codes = {}
+account_rooms = {}
+socket_rooms = {}
+active_room_context = ContextVar("bunker_active_room", default=None)
+
+
+def new_game_state():
+    return {
+        "started": False,
+        "world": None,
+        "player_order": [],
+        "voting": False,
+        "eligible_voters": [],
+        "votes": {},
+        "vote_modifiers": {
+            "double_vote": set(),
+            "muted": set(),
+            "extra_against": [],
+            "immune": set(),
+            "veto": set(),
+        },
+        "selected_pack_id": "base",
+        "selected_pack_owner": None,
+        "selected_pack_name": "Базовый пак",
+        "pack_data": None,
+        "capacity": 0,
+        "configured_capacity": None,
+        "occupants": [],
+        "active_problems": [],
+        "event_log": [],
+        "timer": None,
+        "timer_version": 0,
+        "last_die": None,
+    }
+
+
+game = new_game_state()
+
+
+@contextmanager
+def room_state_context(room_id):
+    global game, players
+    previous_game, previous_players = game, players
+    room = rooms.get(room_id) if room_id else None
+    if room_id and room is None:
+        raise ValueError("Комната больше не существует.")
+    token = active_room_context.set(room_id)
+    if room:
+        game, players = room["game"], room["players"]
+    else:
+        game, players = new_game_state(), {}
+    try:
+        yield room
+    finally:
+        if room:
+            room["game"], room["players"] = game, players
+        game, players = previous_game, previous_players
+        active_room_context.reset(token)
+
+
+def current_room_id():
+    room_id = active_room_context.get()
+    if room_id:
+        return room_id
+    if has_request_context():
+        return socket_rooms.get(request.sid)
+    return None
+
+
+def public_room_list():
+    result = []
+    for room in rooms.values():
+        state = room["game"]
+        players_in_room = room["players"]
+        host = next(
+            (player["nickname"] for player in players_in_room.values() if player["is_host"]),
+            "Ведущий не назначен",
+        )
+        result.append(
+            {
+                "code": room["code"],
+                "host": host,
+                "players_count": len(players_in_room),
+                "started": state["started"],
+                "can_join": not state["started"] and len(players_in_room) < MAX_PLAYERS,
+            }
+        )
+    return sorted(result, key=lambda room: room["code"])
+
+
+def send_hub_state(sid=None):
+    with state_lock:
+        payload = {"rooms": public_room_list()}
+        if sid:
+            socketio.emit("hub_state", payload, to=sid)
+            return
+        for target_sid in socket_users:
+            socketio.emit("hub_state", payload, to=target_sid)
 
 
 def game_synchronized(handler):
     @wraps(handler)
     def wrapped(*args, **kwargs):
         with state_lock:
-            return handler(*args, **kwargs)
+            room_id = socket_rooms.get(request.sid)
+            if room_id not in rooms:
+                room_id = None
+            with room_state_context(room_id):
+                return handler(*args, **kwargs)
 
     return wrapped
 
@@ -439,11 +518,11 @@ def generate_height(age):
     if 6 <= age <= 9:
         minimum, maximum = 110, 145
     elif 10 <= age <= 13:
-        minimum, maximum = 130, 168
+        minimum, maximum = 110, 168
     elif 14 <= age <= 16:
-        minimum, maximum = 150, 188
+        minimum, maximum = 110, 188
     else:
-        minimum, maximum = 140, 212
+        minimum, maximum = 110, 212
     return secrets.randbelow(maximum - minimum + 1) + minimum
 
 
@@ -462,7 +541,7 @@ def generate_body_build(age, items=None):
 
 PROFESSION_LEVELS = ("Стажёр", "Любитель", "Опытный", "Эксперт", "Мастер")
 HOBBY_LEVELS = ("Новичок", "Любитель", "Опытный", "Эксперт", "Гуру")
-SKILL_LEVEL_WEIGHTS = (25, 35, 25, 10, 5)
+SKILL_LEVEL_WEIGHTS = (35, 35, 15, 10, 5)
 HEALTH_SEVERITIES = ("Лёгкая", "Средняя", "Тяжёлая", "Критическая")
 
 
@@ -517,12 +596,39 @@ def player_age(player):
 
 
 def player_card_content(category, items, age, filename):
+    if category == "health" and random.random() < 0.30:
+        healthy = next(
+            (
+                item
+                for item in items
+                if is_healthy_card_name(
+                    item.get("name") or item.get("title") if isinstance(item, dict) else item
+                )
+            ),
+            {"name": "Идеально здоров"},
+        )
+        return card_content(healthy, category)
+
     eligible_items = filter_cards_by_age(items, age)
     if not eligible_items:
         return {
             "value": EMPTY_DATA_TEXT.format(filename=filename),
             "description": "",
         }
+
+    if category == "health":
+        eligible_items = [
+            item
+            for item in eligible_items
+            if not is_healthy_card_name(
+                item.get("name") or item.get("title") if isinstance(item, dict) else item
+            )
+        ]
+        if not eligible_items:
+            return {
+                "value": EMPTY_DATA_TEXT.format(filename=filename),
+                "description": "",
+            }
 
     chosen = secrets.choice(eligible_items)
     if category == "biology":
@@ -816,7 +922,15 @@ def ordered_account_ids():
 
 
 def broadcast_state():
+    room_id = current_room_id()
+    if not room_id:
+        return
+    room = rooms.get(room_id)
+    if not room:
+        return
     public_state = {
+        "room_id": room_id,
+        "room_code": room["code"],
         "started": game["started"],
         "world": game["world"],
         "voting": game["voting"],
@@ -828,7 +942,12 @@ def broadcast_state():
         },
         "selected_pack_id": game["selected_pack_id"],
         "selected_pack_name": game["selected_pack_name"],
-        "capacity": game["capacity"],
+        "capacity": (
+            game["configured_capacity"]
+            if game["configured_capacity"] is not None
+            else game["capacity"] or capacity_for(len(players))
+        ),
+        "configured_capacity": game["configured_capacity"],
         "occupied_seats": occupied_seats(),
         "occupants": [
             {key: occupant[key] for key in ("id", "name", "description", "seats")}
@@ -855,7 +974,7 @@ def broadcast_state():
             for player in [players[account_id]]
         ],
     }
-    socketio.emit("game_state", public_state, to=ROOM)
+    socketio.emit("game_state", public_state, to=room_id)
 
     for player in players.values():
         for sid in player["sids"]:
@@ -879,7 +998,20 @@ def broadcast_state():
 
 def current_player():
     account_id = socket_users.get(request.sid)
-    return players.get(account_id) if account_id else None
+    player = players.get(account_id) if account_id else None
+    if player:
+        return player
+    identity = socket_identities.get(request.sid)
+    if identity and not identity["is_guest"]:
+        return {
+            "account_id": account_id,
+            "nickname": identity["nickname"],
+            "is_guest": False,
+            "is_host": False,
+            "sid": request.sid,
+            "sids": [request.sid],
+        }
+    return None
 
 
 def send_error(message):
@@ -888,15 +1020,18 @@ def send_error(message):
 
 def require_player():
     player = current_player()
-    if not player:
-        send_error("Сначала войдите в игру.")
+    if not player or not socket_rooms.get(request.sid):
+        send_error("Сначала войдите в комнату.")
         return None
     return player
 
 
 def require_registered_player():
-    player = require_player()
-    if player and player["is_guest"]:
+    player = current_player()
+    if not player:
+        send_error("Сначала войдите в аккаунт.")
+        return None
+    if player["is_guest"]:
         send_error("Для этой функции нужен зарегистрированный аккаунт.")
         return None
     return player
@@ -1014,123 +1149,241 @@ def capacity_for(player_count):
     raise ValueError("В одной партии может быть не более 15 игроков.")
 
 
-def emit_authenticated(player, token, sid):
+def emit_authenticated(identity, token, sid, is_host=False, room_code=None):
     account = (
         {
-            "id": player["account_id"],
+            "id": identity["account_id"],
             "email": "",
-            "nickname": player["nickname"],
+            "nickname": identity["nickname"],
             "profile_description": "",
             "stats": None,
             "packs": [],
             "is_guest": True,
         }
-        if player["is_guest"]
-        else account_payload(player["account_id"])
+        if identity["is_guest"]
+        else account_payload(identity["account_id"])
     )
     socketio.emit(
         "authenticated",
         {
             "token": token,
             "account": account,
-            "is_host": player["is_host"],
+            "is_host": is_host,
+            "room_code": room_code,
         },
         to=sid,
     )
 
 
-def attach_account(account, token):
+def attach_authenticated_socket(identity, token):
     sid = request.sid
-    account_id = account["id"]
-    with state_lock:
-        player = players.get(account_id)
-        if game["started"] and not player:
-            emit("auth_error", {"message": "Игра уже началась. Новые игроки не принимаются."})
-            return False
-        if not game["started"] and not player and len(players) >= MAX_PLAYERS:
-            emit("auth_error", {"message": "Лобби заполнено: максимум 15 игроков."})
-            return False
+    account_id = identity["account_id"]
+    socket_users[sid] = account_id
+    socket_identities[sid] = identity
+    room_id = account_rooms.get(account_id)
+    if room_id not in rooms:
+        account_rooms.pop(account_id, None)
+        room_id = None
+    player = None
+    if room_id:
+        with room_state_context(room_id):
+            player = players.get(account_id)
+            if player:
+                player["sid"] = sid
+                player["connected"] = True
+                if sid not in player["sids"]:
+                    player["sids"].append(sid)
+                socket_rooms[sid] = room_id
+                enter_socket_room(room_id)
+                emit_authenticated(
+                    identity, token, sid, player["is_host"], rooms[room_id]["code"]
+                )
+                socketio.emit(
+                    "room_joined",
+                    {"code": rooms[room_id]["code"]},
+                    to=sid,
+                )
+                broadcast_state()
+            else:
+                account_rooms.pop(account_id, None)
+                room_id = None
+    if not room_id:
+        emit_authenticated(identity, token, sid)
+    send_hub_state(sid)
+    return True
 
-        if not player:
-            player = {
-                "account_id": account_id,
-                "nickname": account["nickname"],
-                "is_guest": False,
-                "is_host": not any(item["is_host"] for item in players.values()),
-                "eliminated": False,
-                "connected": True,
-                "sid": sid,
-                "sids": [sid],
-                "cards": {},
-                "extra_cards": {},
-            }
-            players[account_id] = player
-            if player["is_host"] and not game["started"]:
-                game["selected_pack_id"] = "base"
-                game["selected_pack_owner"] = account_id
-                game["selected_pack_name"] = "Базовый пак"
-        player["sid"] = sid
-        player["connected"] = True
-        if sid not in player["sids"]:
-            player["sids"].append(sid)
-        player["nickname"] = account["nickname"]
-        socket_users[sid] = account_id
-        join_room(ROOM)
-        emit_authenticated(player, token, sid)
-        broadcast_state()
-        return True
+
+def attach_account(account, token):
+    identity = {
+        "account_id": account["id"],
+        "nickname": account["nickname"],
+        "is_guest": False,
+    }
+    with state_lock:
+        return attach_authenticated_socket(identity, token)
 
 
 def attach_guest(session, token):
-    sid = request.sid
-    account_id = session["id"]
     with state_lock:
-        player = players.get(account_id)
-        if game["started"] and not player:
-            emit("auth_error", {"message": "Игра уже началась. Новые игроки не принимаются."})
-            return False
-        if not game["started"] and not player and len(players) >= MAX_PLAYERS:
-            emit("auth_error", {"message": "Лобби заполнено: максимум 15 игроков."})
-            return False
+        identity = {
+            "account_id": session["id"],
+            "nickname": session["nickname"],
+            "is_guest": True,
+        }
+        return attach_authenticated_socket(identity, token)
 
-        if not player:
-            with database() as connection:
-                registered = connection.execute(
-                    "SELECT 1 FROM accounts WHERE nickname = ? COLLATE NOCASE",
-                    (session["nickname"],),
-                ).fetchone()
-            if registered or any(
-                item["nickname"].casefold() == session["nickname"].casefold()
-                for item in players.values()
-            ):
-                emit("auth_error", {"message": "Это имя больше недоступно для гостевого входа."})
-                return False
-            player = {
-                "account_id": account_id,
-                "nickname": session["nickname"],
-                "is_guest": True,
-                "is_host": not any(item["is_host"] for item in players.values()),
-                "eliminated": False,
-                "connected": True,
-                "sid": sid,
-                "sids": [sid],
-                "cards": {},
-                "extra_cards": {},
-            }
-            players[account_id] = player
-            if player["is_host"] and not game["started"]:
-                game["selected_pack_id"] = "base"
-                game["selected_pack_owner"] = account_id
-                game["selected_pack_name"] = "Базовый пак"
-        player["sid"] = sid
-        player["connected"] = True
-        if sid not in player["sids"]:
-            player["sids"].append(sid)
-        socket_users[sid] = account_id
-        join_room(ROOM)
-        emit_authenticated(player, token, sid)
+
+def create_room_state(code):
+    room_id = uuid.uuid4().hex
+    room = {
+        "id": room_id,
+        "code": code,
+        "created_at": time.time(),
+        "players": {},
+        "game": new_game_state(),
+    }
+    rooms[room_id] = room
+    room_codes[code] = room_id
+    return room
+
+
+def add_identity_to_room(room, identity, sid):
+    room_id = room["id"]
+    account_id = identity["account_id"]
+    with room_state_context(room_id):
+        if game["started"]:
+            emit("game_error", {"message": "Игра уже началась. Новые игроки не принимаются."})
+            return False
+        if len(players) >= MAX_PLAYERS:
+            emit("game_error", {"message": "Комната заполнена: максимум 15 игроков."})
+            return False
+        if any(
+            player["nickname"].casefold() == identity["nickname"].casefold()
+            and player["account_id"] != account_id
+            for player in players.values()
+        ):
+            emit("game_error", {"message": "Это имя уже используется в комнате."})
+            return False
+        player = {
+            "account_id": account_id,
+            "nickname": identity["nickname"],
+            "is_guest": identity["is_guest"],
+            "is_host": not players,
+            "eliminated": False,
+            "connected": True,
+            "sid": sid,
+            "sids": [sid],
+            "cards": {},
+            "extra_cards": {},
+        }
+        players[account_id] = player
+        if player["is_host"]:
+            game["selected_pack_id"] = "base"
+            game["selected_pack_owner"] = account_id
+            game["selected_pack_name"] = "Базовый пак"
+        account_rooms[account_id] = room_id
+        socket_rooms[sid] = room_id
+        enter_socket_room(room_id)
+        emit(
+            "room_joined",
+            {
+                "code": room["code"],
+                "is_host": player["is_host"],
+                "players_count": len(players),
+            },
+        )
         broadcast_state()
-        return True
+    send_hub_state()
+    return True
+
+
+@socketio.on("create_room")
+def create_room_event(_payload=None):
+    sid = request.sid
+    identity = socket_identities.get(sid)
+    if not identity:
+        emit("auth_error", {"message": "Сначала войдите в аккаунт или укажите имя."})
+        return
+    with state_lock:
+        current = account_rooms.get(identity["account_id"])
+        if current in rooms:
+            emit("game_error", {"message": "Сначала выйдите из текущей комнаты."})
+            return
+        code = secrets.token_hex(3).upper()
+        while code in room_codes:
+            code = secrets.token_hex(3).upper()
+        room = create_room_state(code)
+        add_identity_to_room(room, identity, sid)
+
+
+@socketio.on("join_game_room")
+def join_game_room(payload):
+    sid = request.sid
+    identity = socket_identities.get(sid)
+    if not identity:
+        emit("auth_error", {"message": "Сначала войдите в аккаунт или укажите имя."})
+        return
+    if not isinstance(payload, dict):
+        emit("game_error", {"message": "Введите код комнаты."})
+        return
+    code = str(payload.get("code", "")).strip().upper()
+    with state_lock:
+        current = account_rooms.get(identity["account_id"])
+        if current in rooms:
+            emit("game_error", {"message": "Сначала выйдите из текущей комнаты."})
+            return
+        room_id = room_codes.get(code)
+        room = rooms.get(room_id)
+        if not room:
+            emit("game_error", {"message": "Комната с таким кодом не найдена."})
+            return
+        add_identity_to_room(room, identity, sid)
+
+
+@socketio.on("leave_game_room")
+def leave_game_room(_payload=None):
+    sid = request.sid
+    account_id = socket_users.get(sid)
+    room_id = socket_rooms.get(sid)
+    if not account_id or not room_id or room_id not in rooms:
+        emit("game_error", {"message": "Вы сейчас не находитесь в комнате."})
+        return
+    with state_lock:
+        room = rooms.get(room_id)
+        if not room:
+            socket_rooms.pop(sid, None)
+            return
+        with room_state_context(room_id):
+            player = players.pop(account_id, None)
+            if player:
+                for player_sid in player["sids"]:
+                    socket_rooms.pop(player_sid, None)
+                    leave_room(room_id, sid=player_sid)
+                    socketio.emit("room_left", {}, to=player_sid)
+            account_rooms.pop(account_id, None)
+            game["votes"].pop(account_id, None)
+            game["eligible_voters"] = [
+                voter for voter in game["eligible_voters"] if voter != account_id
+            ]
+            if player and player["is_host"] and players:
+                next_host = next(iter(players.values()))
+                set_player_host(next_host)
+                game["selected_pack_id"] = "base"
+                game["selected_pack_owner"] = next_host["account_id"]
+                game["selected_pack_name"] = "Базовый пак"
+            if not players:
+                game["timer_version"] += 1
+            else:
+                broadcast_state()
+        if not room["players"]:
+            room_codes.pop(room["code"], None)
+            rooms.pop(room_id, None)
+        send_hub_state()
+
+
+@socketio.on("list_rooms")
+def list_rooms(_payload=None):
+    send_hub_state(request.sid)
 
 
 def issue_session_token(account_id):
@@ -1206,7 +1459,7 @@ def make_verification_code(email, nickname, password_hash):
 
 
 def capacity_and_events(pack, player_count, problems=None):
-    game["capacity"] = capacity_for(player_count)
+    game["capacity"] = game["configured_capacity"] or capacity_for(player_count)
     game["occupants"] = []
     game["active_problems"] = []
     game["event_log"] = []
@@ -1292,6 +1545,7 @@ def finish_voting():
                 result_message = "Изгнание отменено правом вето. Никто не выбыл."
             else:
                 expelled = players[expelled_id]
+                reveal_player_characteristics(expelled)
                 expelled["eliminated"] = True
                 increment_stat(expelled["account_id"], "games_expelled")
                 result_message = "{} изгнан(а) большинством голосов.".format(
@@ -1305,21 +1559,61 @@ def finish_voting():
     game["votes"] = {}
     game["vote_modifiers"] = empty_vote_modifiers()
     broadcast_state()
-    socketio.emit("game_message", {"message": result_message}, to=ROOM)
+    socketio.emit("game_message", {"message": result_message}, to=current_room_id())
 
 
-def timer_task(version):
+def reveal_player_characteristics(player):
+    cards = player["cards"]
+    for category in PLAYER_CATEGORIES:
+        card = cards.get(category)
+        if card:
+            card["is_revealed"] = True
+
+
+@socketio.on("admin_expel_player")
+@game_synchronized
+def admin_expel_player(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    target_id = payload.get("player_id")
+    target = players.get(target_id) if isinstance(target_id, str) else None
+    if not game["started"] or not target or target["eliminated"]:
+        send_error("Выберите игрока, который ещё находится в игре.")
+        return
+    reveal_player_characteristics(target)
+    target["eliminated"] = True
+    game["votes"].pop(target_id, None)
+    game["eligible_voters"] = [
+        voter_id for voter_id in game["eligible_voters"] if voter_id != target_id
+    ]
+    increment_stat(target["account_id"], "games_expelled")
+    message = "Ведущий изгнал игрока {}. Все его характеристики раскрыты.".format(
+        target["nickname"]
+    )
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
+    socketio.emit("game_message", {"message": message}, to=current_room_id())
+
+
+def timer_task(room_id, version):
     while True:
         with state_lock:
-            if version != game["timer_version"] or not game["timer"]:
+            if room_id not in rooms:
                 return
-            remaining = remaining_seconds()
-            if remaining <= 0:
-                game["timer"] = None
-                broadcast_state()
-                socketio.emit("game_message", {"message": "Время вышло."}, to=ROOM)
-                return
-        socketio.emit("timer_tick", {"remaining": remaining}, to=ROOM)
+            with room_state_context(room_id):
+                if version != game["timer_version"] or not game["timer"]:
+                    return
+                remaining = remaining_seconds()
+                if remaining <= 0:
+                    game["timer"] = None
+                    broadcast_state()
+                    socketio.emit(
+                        "game_message",
+                        {"message": "Время вышло."},
+                        to=room_id,
+                    )
+                    return
+        socketio.emit("timer_tick", {"remaining": remaining}, to=room_id)
         socketio.sleep(1)
 
 
@@ -1529,21 +1823,33 @@ def restore_session(payload):
 
 @socketio.on("logout")
 def logout():
-    player = require_player()
-    if not player:
+    sid = request.sid
+    account_id = socket_users.get(sid)
+    if not account_id:
+        emit("auth_error", {"message": "Сессия уже завершена."})
         return
-    if player["is_guest"]:
+    identity = socket_identities.get(sid, {})
+    if identity.get("is_guest"):
         for token_hash, session in list(guest_sessions.items()):
-            if session["id"] == player["account_id"]:
+            if session["id"] == account_id:
                 guest_sessions.pop(token_hash, None)
     else:
         with database() as connection:
             connection.execute(
                 "UPDATE accounts SET session_token_hash = NULL WHERE id = ?",
-                (player["account_id"],),
+                (account_id,),
             )
-    for sid in list(player["sids"]):
-        socketio.server.disconnect(sid, namespace="/")
+    all_sids = [
+        target_sid
+        for target_sid, user_id in socket_users.items()
+        if user_id == account_id
+    ]
+    room_id = socket_rooms.get(sid)
+    if room_id:
+        leave_game_room()
+    for target_sid in all_sids:
+        socketio.emit("logged_out", {}, to=target_sid)
+        socketio.server.disconnect(target_sid, namespace="/")
 
 
 @socketio.on("get_profile")
@@ -1833,7 +2139,7 @@ def start_game():
                     game["capacity"]
                 )
             },
-            to=ROOM,
+            to=current_room_id(),
         )
         for event in game["event_log"]:
             message = (
@@ -1841,7 +2147,7 @@ def start_game():
                 if isinstance(event, dict)
                 else event
             )
-            socketio.emit("game_message", {"message": message}, to=ROOM)
+            socketio.emit("game_message", {"message": message}, to=current_room_id())
 
 
 @socketio.on("reveal_card")
@@ -1960,7 +2266,7 @@ def use_action_card(payload):
             "{} использовал «{}»: {}".format(player["nickname"], card["value"], message)
         )
         broadcast_state()
-        socketio.emit("game_message", {"message": message}, to=ROOM)
+        socketio.emit("game_message", {"message": message}, to=current_room_id())
 
     def reject_no_targets():
         send_error("Карта не применена: подходящих целей не найдено.")
@@ -2410,6 +2716,7 @@ def reset_game():
                 "selected_pack_name": "Базовый пак",
                 "pack_data": None,
                 "capacity": 0,
+                "configured_capacity": None,
                 "occupants": [],
                 "event_log": [],
                 "timer": None,
@@ -2434,7 +2741,7 @@ def reset_game():
         if current_host:
             game["selected_pack_owner"] = current_host["account_id"]
         broadcast_state()
-        socketio.emit("game_message", {"message": "Партия сброшена."}, to=ROOM)
+        socketio.emit("game_message", {"message": "Партия сброшена."}, to=current_room_id())
 
 
 @socketio.on("admin_start_timer")
@@ -2454,7 +2761,7 @@ def admin_start_timer(payload):
         version = game["timer_version"]
         game["timer"] = {"deadline": time.time() + seconds}
         broadcast_state()
-        socketio.start_background_task(timer_task, version)
+        socketio.start_background_task(timer_task, current_room_id(), version)
 
 
 @socketio.on("admin_stop_timer")
@@ -2482,6 +2789,14 @@ def admin_roll_dice(payload):
         "result": secrets.randbelow(sides) + 1,
         "nickname": current_player()["nickname"],
     }
+    game["event_log"].append(
+        {
+            "value": "{} бросил D{}: {}.".format(
+                game["last_die"]["nickname"], sides, game["last_die"]["result"]
+            ),
+            "description": "",
+        }
+    )
     broadcast_state()
 
 
@@ -2551,8 +2866,442 @@ def admin_change_card(payload):
                 card["label"], target["nickname"]
             )
         },
-        to=ROOM,
+        to=current_room_id(),
     )
+
+
+@socketio.on("admin_replace_card")
+@game_synchronized
+def admin_replace_card(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    target = players.get(payload.get("player_id"))
+    category = payload.get("category")
+    mode = payload.get("mode", "random")
+    if not game["started"] or not target or not is_player_category(category):
+        send_error("Выберите игрока и существующую характеристику.")
+        return
+    card = target["cards"].get(category)
+    if not card:
+        send_error("Эта характеристика недоступна.")
+        return
+    if mode == "manual":
+        value = str(payload.get("value", "")).strip()
+        if not value:
+            send_error("Введите значение характеристики.")
+            return
+        content = (
+            card_content({"name": value}, category)
+            if category == "health"
+            else {"value": value, "description": ""}
+        )
+    else:
+        content = draw_player_card(category, target)
+        if not content:
+            send_error("Для этой категории нет подходящих карточек в паке.")
+            return
+    set_card_values(
+        card,
+        [{"value": content["value"], "description": content["description"]}],
+        True,
+    )
+    message = "Ведущий заменил характеристику «{}» игрока {}.".format(
+        card["label"], target["nickname"]
+    )
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
+
+
+@socketio.on("admin_set_skill_rank")
+@game_synchronized
+def admin_set_skill_rank(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    target_id = payload.get("player_id")
+    target = players.get(target_id) if isinstance(target_id, str) else None
+    category = payload.get("category")
+    levels = PROFESSION_LEVELS if category == "profession" else HOBBY_LEVELS
+    try:
+        rank_index = int(payload.get("rank"))
+    except (TypeError, ValueError):
+        rank_index = -1
+    if (
+        not game["started"]
+        or not target
+        or not isinstance(category, str)
+        or category not in {"profession", "hobby"}
+        or not 0 <= rank_index < len(levels)
+    ):
+        send_error("Выберите игрока и допустимый ранг профессии или хобби.")
+        return
+    card = target["cards"].get(category)
+    if not card:
+        send_error("Эта характеристика недоступна.")
+        return
+    values = stored_card_values(card)
+    if not values:
+        send_error("Нельзя изменить ранг у пустой характеристики.")
+        return
+    for item in values:
+        name = re.sub(r"\s*\([^()]*\)\s*$", "", item["value"]).strip()
+        item["value"] = "{} ({})".format(name, levels[rank_index])
+    set_card_values(card, values, True)
+    message = "Ведущий изменил ранг «{}» игрока {} на «{}».".format(
+        card["label"], target["nickname"], levels[rank_index]
+    )
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
+
+
+@socketio.on("admin_edit_health")
+@game_synchronized
+def admin_edit_health(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    target_id = payload.get("player_id")
+    target = players.get(target_id) if isinstance(target_id, str) else None
+    operation = payload.get("operation")
+    if not game["started"] or not target:
+        send_error("Выберите игрока в начатой партии.")
+        return
+    card = target["cards"].get("health")
+    if not card:
+        send_error("У игрока недоступна характеристика здоровья.")
+        return
+    if operation == "cure":
+        healthy = next(
+            (
+                item
+                for item in game["pack_data"].get("health", [])
+                if isinstance(item, dict)
+                and is_healthy_card_name(item.get("name") or item.get("title"))
+            ),
+            {"name": "Идеально здоров"},
+        )
+        content = card_content(healthy, "health")
+    elif operation == "random":
+        content = draw_player_card("health", target)
+        if not content:
+            send_error("В выбранном паке нет карточек здоровья.")
+            return
+    elif operation == "severity":
+        severity = str(payload.get("severity", ""))
+        if severity not in HEALTH_SEVERITIES:
+            send_error("Выберите допустимую степень болезни.")
+            return
+        illness = re.sub(
+            r"\s*[—-]\s*Степень болезни:.*$",
+            "",
+            card["value"],
+        ).strip()
+        if not illness or is_healthy_card_name(illness):
+            send_error("У здорового игрока нет болезни, степень которой можно изменить.")
+            return
+        content = {
+            "value": "{} — Степень болезни: {}".format(illness, severity),
+            "description": card.get("description", ""),
+        }
+    elif operation == "manual":
+        illness = str(payload.get("value", "")).strip()
+        if not illness:
+            send_error("Введите название болезни.")
+            return
+        severity = str(payload.get("severity", ""))
+        if severity not in HEALTH_SEVERITIES:
+            send_error("Выберите допустимую степень болезни.")
+            return
+        content = {
+            "value": "{} — Степень болезни: {}".format(illness, severity),
+            "description": "",
+        }
+    else:
+        send_error("Неизвестное действие с характеристикой здоровья.")
+        return
+    set_card_values(
+        card,
+        [{"value": content["value"], "description": content["description"]}],
+        True,
+    )
+    message = (
+        "Ведущий обновил здоровье игрока {}: {}.".format(
+            target["nickname"], content["value"]
+        )
+    )
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
+
+
+@socketio.on("admin_toggle_gender")
+@game_synchronized
+def admin_toggle_gender(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    target_id = payload.get("player_id")
+    target = players.get(target_id) if isinstance(target_id, str) else None
+    card = target["cards"].get("biology") if target else None
+    if not game["started"] or not card:
+        send_error("Выберите игрока в начатой партии.")
+        return
+    value = card["value"]
+    match = re.search(r"Пол:\s*(Мужчина|Женщина)", value)
+    if not match:
+        send_error("В биологической карте не удалось определить пол.")
+        return
+    gender = "Женщина" if match.group(1) == "Мужчина" else "Мужчина"
+    updated = value[:match.start(1)] + gender + value[match.end(1):]
+    set_card_values(
+        card,
+        [{"value": updated, "description": card.get("description", "")}],
+        True,
+    )
+    message = "Ведущий изменил пол игрока {} на {}.".format(target["nickname"], gender)
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
+
+
+@socketio.on("admin_swap_cards")
+@game_synchronized
+def admin_swap_cards(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    source_id, target_id = payload.get("source_id"), payload.get("target_id")
+    first = players.get(source_id) if isinstance(source_id, str) else None
+    second = players.get(target_id) if isinstance(target_id, str) else None
+    category = payload.get("category")
+    if (
+        not game["started"]
+        or not first
+        or not second
+        or first is second
+        or not is_player_category(category)
+    ):
+        send_error("Выберите двух разных игроков и категорию.")
+        return
+    first_card, second_card = first["cards"].get(category), second["cards"].get(category)
+    if not first_card or not second_card:
+        send_error("У одного из игроков характеристика недоступна.")
+        return
+    first_values, second_values = stored_card_values(first_card), stored_card_values(second_card)
+    set_card_values(first_card, second_values, True)
+    set_card_values(second_card, first_values, True)
+    message = "Ведущий обменял характеристику «{}» между {} и {}.".format(
+        PLAYER_CATEGORIES[category][0], first["nickname"], second["nickname"]
+    )
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
+
+
+@socketio.on("admin_add_card_item")
+@game_synchronized
+def admin_add_card_item(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    target_id = payload.get("player_id")
+    target = players.get(target_id) if isinstance(target_id, str) else None
+    category = payload.get("category")
+    value = str(payload.get("value", "")).strip()
+    if not game["started"] or not target or not is_player_category(category) or not value:
+        send_error("Выберите игрока, категорию и введите значение.")
+        return
+    card = target["cards"].get(category)
+    if not card:
+        send_error("Эта характеристика недоступна.")
+        return
+    if category == "health":
+        content = card_content({"name": value}, category)
+        value = content["value"]
+        description = content["description"]
+    else:
+        description = ""
+    add_card_value(card, {"value": value, "description": description})
+    message = "Ведущий добавил «{}» к характеристике «{}» игрока {}.".format(
+        value, card["label"], target["nickname"]
+    )
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
+
+
+@socketio.on("admin_remove_card_item")
+@game_synchronized
+def admin_remove_card_item(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    target_id = payload.get("player_id")
+    target = players.get(target_id) if isinstance(target_id, str) else None
+    category = payload.get("category")
+    if not game["started"] or not target or not is_player_category(category):
+        send_error("Выберите игрока и категорию.")
+        return
+    card = target["cards"].get(category)
+    if not card:
+        send_error("Эта характеристика недоступна.")
+        return
+    try:
+        index = int(payload.get("index", 0))
+    except (TypeError, ValueError):
+        index = -1
+    removed = remove_card_value(card, index)
+    if not removed:
+        send_error("По этому индексу нет элемента для удаления.")
+        return
+    message = "Ведущий удалил «{}» из характеристики «{}» игрока {}.".format(
+        removed["value"], card["label"], target["nickname"]
+    )
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
+
+
+@socketio.on("admin_vote_modifier")
+@game_synchronized
+def admin_vote_modifier(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    if not game["voting"]:
+        send_error("Изменять голоса можно только во время текущего голосования.")
+        return
+    target_id = payload.get("player_id")
+    target = players.get(target_id) if isinstance(target_id, str) else None
+    operation = payload.get("operation")
+    if not target or target["eliminated"]:
+        send_error("Выберите игрока, который ещё находится в игре.")
+        return
+    modifiers = game["vote_modifiers"]
+    if operation == "mute_vote":
+        if target_id not in game["eligible_voters"]:
+            send_error("У этого игрока нет активного права голоса.")
+            return
+        game["eligible_voters"].remove(target_id)
+        game["votes"].pop(target_id, None)
+        modifiers["muted"].add(target_id)
+        modifiers["muted"].add(target_id)
+    elif operation == "immunity":
+        modifiers["immune"].add(target_id)
+        game["votes"] = {
+            voter_id: voted_for
+            for voter_id, voted_for in game["votes"].items()
+            if voted_for != target_id
+        }
+    elif operation == "double_vote":
+        modifiers["double_vote"].add(target_id)
+    elif operation == "extra_against":
+        modifiers["extra_against"].append(target_id)
+    elif operation == "annul_vote":
+        if target_id not in game["votes"]:
+            send_error("У выбранного игрока ещё нет голоса для аннулирования.")
+            return
+        game["votes"].pop(target_id)
+    else:
+        send_error("Неизвестный модификатор голосования.")
+        return
+    message = "Ведущий применил действие голосования к игроку {}.".format(target["nickname"])
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
+
+
+@socketio.on("admin_edit_bunker")
+@game_synchronized
+def admin_edit_bunker(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    if not game["started"] or not game["world"]:
+        send_error("Изменить бункер можно после начала игры.")
+        return
+    kind = payload.get("kind")
+    operation = payload.get("operation")
+    value = str(payload.get("value", "")).strip()
+    description = str(payload.get("description", "")).strip()
+    if kind == "food":
+        if operation == "remove":
+            game["world"]["food"] = {"value": "Провизия не задана", "description": ""}
+        elif value:
+            game["world"]["food"] = {"value": value, "description": description}
+        else:
+            send_error("Введите значение провизии.")
+            return
+    else:
+        collection = game["world"]["items"] if kind == "item" else game["active_problems"] if kind == "problem" else None
+        if collection is None:
+            send_error("Выберите предмет, проблему или провизию.")
+            return
+        try:
+            index = int(payload.get("index", 0))
+        except (TypeError, ValueError):
+            index = -1
+        if operation == "add":
+            if not value:
+                send_error("Введите название для добавления.")
+                return
+            content = {"value": value, "description": description}
+            if kind == "problem":
+                content = {"id": uuid.uuid4().hex, "name": value, "description": description}
+            collection.append(content)
+        elif operation == "remove":
+            if not 0 <= index < len(collection):
+                send_error("По этому индексу нет элемента для удаления.")
+                return
+            collection.pop(index)
+        elif operation == "replace":
+            if not 0 <= index < len(collection) or not value:
+                send_error("Укажите существующий индекс и новое значение.")
+                return
+            if kind == "problem":
+                collection[index].update({"name": value, "description": description})
+            else:
+                collection[index] = {"value": value, "description": description}
+        else:
+            send_error("Неизвестная операция с бункером.")
+            return
+    message = "Ведущий изменил содержимое бункера."
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
+
+
+@socketio.on("admin_adjust_capacity")
+@game_synchronized
+def admin_adjust_capacity(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    try:
+        delta = int(payload.get("delta"))
+    except (TypeError, ValueError):
+        delta = 0
+    if delta not in {-1, 1}:
+        send_error("Число мест можно менять только на одно за раз.")
+        return
+    baseline = game["configured_capacity"]
+    if baseline is None:
+        baseline = game["capacity"] or capacity_for(len(players))
+    new_capacity = baseline + delta
+    minimum = (
+        sum(1 for player in players.values() if not player["eliminated"])
+        + occupied_seats()
+        if game["started"]
+        else 1
+    )
+    if not minimum <= new_capacity <= MAX_PLAYERS:
+        send_error("Число мест должно быть от {} до {}.".format(minimum, MAX_PLAYERS))
+        return
+    game["configured_capacity"] = new_capacity
+    if game["started"]:
+        game["capacity"] = new_capacity
+    broadcast_state()
+
+
+@socketio.on("admin_set_host")
+@game_synchronized
+def admin_set_host(payload):
+    if not require_host() or not isinstance(payload, dict):
+        return
+    target_id = payload.get("player_id")
+    target = players.get(target_id) if isinstance(target_id, str) else None
+    if not target:
+        send_error("Выберите игрока в этой комнате.")
+        return
+    set_player_host(target)
+    game["selected_pack_owner"] = target["account_id"]
+    message = "{} стал(а) ведущим.".format(target["nickname"])
+    game["event_log"].append({"value": message, "description": ""})
+    broadcast_state()
 
 
 @socketio.on("admin_transfer_card")
@@ -2611,7 +3360,7 @@ def admin_transfer_card(payload):
                 transferred["value"], source["nickname"], target["nickname"]
             )
         },
-        to=ROOM,
+        to=current_room_id(),
     )
 
 
@@ -2649,7 +3398,7 @@ def admin_add_card(payload):
                 target["nickname"], label
             )
         },
-        to=ROOM,
+        to=current_room_id(),
     )
 
 
@@ -2670,7 +3419,7 @@ def admin_resolve_problem(payload):
     message = "Ведущий устранил проблему: {}.".format(problem["name"])
     game["event_log"].append({"value": message, "description": ""})
     broadcast_state()
-    socketio.emit("game_message", {"message": message}, to=ROOM)
+    socketio.emit("game_message", {"message": message}, to=current_room_id())
 
 
 @socketio.on("admin_remove_occupant")
@@ -2695,7 +3444,7 @@ def admin_remove_occupant(payload):
     socketio.emit(
         "game_message",
         {"message": "Незваный гость «{}» выселен.".format(occupant["name"])},
-        to=ROOM,
+        to=current_room_id(),
     )
 
 
@@ -2703,53 +3452,56 @@ def admin_remove_occupant(payload):
 def disconnect():
     sid = request.sid
     account_id = socket_users.pop(sid, None)
+    socket_identities.pop(sid, None)
+    room_id = socket_rooms.pop(sid, None)
     if not account_id:
         return
     with state_lock:
-        player = players.get(account_id)
-        if not player or sid not in player["sids"]:
+        if not room_id or room_id not in rooms:
+            send_hub_state()
             return
-        player["sids"].remove(sid)
-        player["connected"] = bool(player["sids"])
-        player["sid"] = player["sids"][0] if player["sids"] else None
-        if player["connected"]:
-            broadcast_state()
-            return
-        game["votes"].pop(account_id, None)
-        game["eligible_voters"] = [
-            voter for voter in game["eligible_voters"] if voter != account_id
-        ]
-        if not game["started"]:
-            players.pop(account_id, None)
-        if player["is_host"]:
-            next_host = next(
-                (
-                    candidate
-                    for candidate in players.values()
-                    if candidate["connected"]
-                ),
-                None,
-            )
-            if next_host:
-                set_player_host(next_host)
-                if not game["started"]:
-                    game["selected_pack_id"] = "base"
-                    game["selected_pack_owner"] = next_host["account_id"]
-                    game["selected_pack_name"] = "Базовый пак"
-        if game["voting"]:
-            eligible = [
-                voter
-                for voter in game["eligible_voters"]
-                if voter in players and players[voter]["connected"]
-            ]
-            if eligible and all(voter in game["votes"] for voter in eligible):
-                finish_voting()
+        with room_state_context(room_id):
+            player = players.get(account_id)
+            if not player or sid not in player["sids"]:
+                send_hub_state()
                 return
-            if len(eligible) < 2:
-                game["voting"] = False
-                game["eligible_voters"] = []
-                game["votes"] = {}
-        broadcast_state()
+            player["sids"].remove(sid)
+            player["connected"] = bool(player["sids"])
+            player["sid"] = player["sids"][0] if player["sids"] else None
+            if not player["connected"]:
+                game["votes"].pop(account_id, None)
+                game["eligible_voters"] = [
+                    voter for voter in game["eligible_voters"] if voter != account_id
+                ]
+                if player["is_host"]:
+                    next_host = next(
+                        (
+                            candidate
+                            for candidate in players.values()
+                            if candidate["connected"]
+                        ),
+                        None,
+                    )
+                    if next_host:
+                        set_player_host(next_host)
+                        if not game["started"]:
+                            game["selected_pack_id"] = "base"
+                            game["selected_pack_owner"] = next_host["account_id"]
+                            game["selected_pack_name"] = "Базовый пак"
+                if game["voting"]:
+                    eligible = [
+                        voter
+                        for voter in game["eligible_voters"]
+                        if voter in players and players[voter]["connected"]
+                    ]
+                    if eligible and all(voter in game["votes"] for voter in eligible):
+                        finish_voting()
+                    elif len(eligible) < 2:
+                        game["voting"] = False
+                        game["eligible_voters"] = []
+                        game["votes"] = {}
+            broadcast_state()
+        send_hub_state()
 
 
 if __name__ == "__main__":

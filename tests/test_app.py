@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -25,29 +26,15 @@ class BunkerAppTests(unittest.TestCase):
             (email, code)
         )
         with app.state_lock:
-            app.players.clear()
+            app.players = {}
             app.socket_users.clear()
+            app.socket_identities.clear()
+            app.socket_rooms.clear()
             app.guest_sessions.clear()
-            app.game.update(
-                {
-                    "started": False,
-                    "world": None,
-                    "voting": False,
-                    "eligible_voters": [],
-                    "votes": {},
-                    "vote_modifiers": app.empty_vote_modifiers(),
-                    "selected_pack_id": "base",
-                    "selected_pack_owner": None,
-                    "selected_pack_name": "Базовый пак",
-                    "pack_data": None,
-                    "capacity": 0,
-                    "occupants": [],
-                    "event_log": [],
-                    "timer": None,
-                    "last_die": None,
-                }
-            )
-            app.game["timer_version"] += 1
+            app.rooms.clear()
+            app.room_codes.clear()
+            app.account_rooms.clear()
+            app.game = app.new_game_state()
         with database() as connection:
             connection.execute("DELETE FROM packs")
             connection.execute("DELETE FROM email_verifications")
@@ -85,11 +72,30 @@ class BunkerAppTests(unittest.TestCase):
         )
         return client, authenticated
 
+    def enter_room(self, client, code=None):
+        if code is None:
+            client.emit("create_room")
+        else:
+            client.emit("join_game_room", {"code": code})
+        events = client.get_received()
+        joined = next(
+            event["args"][0]
+            for event in events
+            if event["name"] == "room_joined"
+        )
+        room_id = app.room_codes[joined["code"]]
+        app.players = app.rooms[room_id]["players"]
+        app.game = app.rooms[room_id]["game"]
+        return joined["code"]
+
     def start_base_game(self, nicknames):
         sessions = [
             self.register(name, "{}@example.test".format(name.lower()))
             for name in nicknames
         ]
+        code = self.enter_room(sessions[0][0])
+        for client, _ in sessions[1:]:
+            self.enter_room(client, code)
         sessions[0][0].emit("start_game")
         for client, _ in sessions:
             client.get_received()
@@ -115,6 +121,7 @@ class BunkerAppTests(unittest.TestCase):
         )
         self.assertTrue(guest_auth["account"]["is_guest"])
         self.assertEqual(guest_auth["account"]["packs"], [])
+        room_code = self.enter_room(guest)
 
         reconnect = self.new_client()
         reconnect.emit("guest_login", {"token": guest_auth["token"]})
@@ -131,12 +138,51 @@ class BunkerAppTests(unittest.TestCase):
         )
 
         _, account_auth = self.register("AccountPlayer", "account@example.test")
+        self.enter_room(_, room_code)
         guest.emit("start_game")
         self.assertTrue(app.game["started"])
         self.assertIn(guest_auth["account"]["id"], app.players)
         self.assertIsNone(app.get_account(guest_auth["account"]["id"]))
         account = app.get_account(account_auth["account"]["id"])
         self.assertEqual(account["games_played"], 1)
+
+    def test_rooms_are_isolated_and_account_can_only_join_one(self):
+        host_one, auth_one = self.register("RoomHostOne", "room-one@example.test")
+        player_one, _ = self.register("RoomPlayerOne", "room-player@example.test")
+        host_two, auth_two = self.register("RoomHostTwo", "room-two@example.test")
+        room_one = self.enter_room(host_one)
+        self.enter_room(player_one, room_one)
+        room_two = self.enter_room(host_two)
+        room_one_id = app.room_codes[room_one]
+        room_two_id = app.room_codes[room_two]
+        self.assertNotEqual(room_one_id, room_two_id)
+        self.assertNotEqual(
+            set(app.rooms[room_one_id]["players"]),
+            set(app.rooms[room_two_id]["players"]),
+        )
+
+        for client in (host_one, player_one, host_two):
+            client.get_received()
+        host_one.emit("start_game")
+        host_one.get_received()
+        player_one.get_received()
+        self.assertTrue(app.rooms[room_one_id]["game"]["started"])
+        self.assertFalse(app.rooms[room_two_id]["game"]["started"])
+        self.assertFalse(
+            any(event["name"] == "game_state" for event in host_two.get_received())
+        )
+
+        host_one.emit("join_game_room", {"code": room_two})
+        errors = host_one.get_received()
+        self.assertTrue(any(event["name"] == "game_error" for event in errors))
+        self.assertEqual(
+            app.account_rooms[auth_one["account"]["id"]],
+            room_one_id,
+        )
+        self.assertEqual(
+            app.account_rooms[auth_two["account"]["id"]],
+            room_two_id,
+        )
 
     def test_email_verification_and_unique_nicknames(self):
         self.register("UniqueName", "first@example.test")
@@ -216,7 +262,12 @@ class BunkerAppTests(unittest.TestCase):
 
     def test_game_start_sends_two_action_cards_to_each_player(self):
         sessions = self.start_base_game(["TwoCardsHost", "TwoCardsGuest"])
-        app.broadcast_state()
+        room_id = app.socket_rooms[next(
+            sid for sid, account_id in app.socket_users.items()
+            if account_id == sessions[0][1]["account"]["id"]
+        )]
+        with app.room_state_context(room_id):
+            app.broadcast_state()
 
         for client, authenticated in sessions:
             private_state = next(
@@ -634,6 +685,74 @@ class BunkerAppTests(unittest.TestCase):
         self.assertFalse(app.game["voting"])
         self.assertFalse(any(app.players[account_id]["eliminated"] for account_id in ids))
 
+    def test_vote_expel_reveals_all_characteristics(self):
+        sessions = self.start_base_game(["RevealHost", "RevealTarget"])
+        host, target = sessions[0][0], sessions[1][0]
+        host_id = sessions[0][1]["account"]["id"]
+        target_id = sessions[1][1]["account"]["id"]
+        app.game["voting"] = True
+        app.game["votes"] = {host_id: target_id}
+        app.game["eligible_voters"] = [host_id]
+        for category in app.PLAYER_CATEGORIES:
+            app.players[target_id]["cards"][category]["is_revealed"] = False
+
+        host.emit("finish_voting")
+        expelled_state = [
+            event["args"][0]
+            for event in target.get_received()
+            if event["name"] == "game_state"
+        ][-1]
+        expelled = next(player for player in expelled_state["players"] if player["id"] == target_id)
+        self.assertTrue(expelled["eliminated"])
+        self.assertTrue(
+            all(card["is_revealed"] for card in expelled["cards"] if card["key"] in app.PLAYER_CATEGORIES)
+        )
+
+    def test_manual_admin_expel_reveals_all_characteristics(self):
+        sessions = self.start_base_game(["ManualRevealHost", "ManualRevealTarget"])
+        host, target = sessions[0][0], sessions[1][0]
+        target_id = sessions[1][1]["account"]["id"]
+        for category in app.PLAYER_CATEGORIES:
+            app.players[target_id]["cards"][category]["is_revealed"] = False
+
+        host.emit("admin_expel_player", {"player_id": target_id})
+        expelled_state = [
+            event["args"][0]
+            for event in target.get_received()
+            if event["name"] == "game_state"
+        ][-1]
+        expelled = next(player for player in expelled_state["players"] if player["id"] == target_id)
+        self.assertTrue(expelled["eliminated"])
+        self.assertTrue(
+            all(card["is_revealed"] for card in expelled["cards"] if card["key"] in app.PLAYER_CATEGORIES)
+        )
+
+    def test_admin_can_set_skill_rank_toggle_gender_and_adjust_capacity(self):
+        sessions = self.start_base_game(["AdminToolsHost", "AdminToolsTarget"])
+        host = sessions[0][0]
+        target_id = sessions[1][1]["account"]["id"]
+
+        host.emit(
+            "admin_set_skill_rank",
+            {"player_id": target_id, "category": "profession", "rank": 3},
+        )
+        self.assertIn("(Эксперт)", app.players[target_id]["cards"]["profession"]["value"])
+
+        old_gender = re.search(
+            r"Пол:\s*(Мужчина|Женщина)",
+            app.players[target_id]["cards"]["biology"]["value"],
+        ).group(1)
+        host.emit("admin_toggle_gender", {"player_id": target_id})
+        new_gender = re.search(
+            r"Пол:\s*(Мужчина|Женщина)",
+            app.players[target_id]["cards"]["biology"]["value"],
+        ).group(1)
+        self.assertNotEqual(old_gender, new_gender)
+
+        host.emit("admin_adjust_capacity", {"delta": 1})
+        self.assertEqual(app.game["capacity"], 4)
+        self.assertEqual(app.game["configured_capacity"], 4)
+
     def test_dice_actions_and_bunker_events_are_recorded(self):
         sessions = self.start_base_game(["EffectHost", "EffectTarget"])
         clients = [session[0] for session in sessions]
@@ -786,6 +905,8 @@ class BunkerAppTests(unittest.TestCase):
     def test_pack_game_admin_and_reconnect_flow(self):
         host, host_auth = self.register("HostPlayer", "host@example.test")
         player, player_auth = self.register("SecondPlayer", "player@example.test")
+        room_code = self.enter_room(host)
+        self.enter_room(player, room_code)
 
         pack = {key: [] for key in app.PACK_FILES}
         pack["catastrophes"] = [{"name": "Storm"}]
@@ -990,7 +1111,7 @@ class BunkerAppTests(unittest.TestCase):
                 if person["id"] == player_id
             )["eliminated"]
         )
-        self.assertTrue(host_auth["is_host"])
+        self.assertTrue(app.players[host_auth["account"]["id"]]["is_host"])
 
     def test_capacity_boundaries(self):
         for player_count, expected in ((1, 3), (7, 3), (8, 4), (10, 4), (11, 5), (15, 5)):
@@ -1129,6 +1250,19 @@ class BunkerAppTests(unittest.TestCase):
         self.assertNotIn("severity", illness)
         self.assertNotIn("severity", healthy)
 
+    def test_health_generation_has_healthy_chance_and_illness_draw_excludes_healthy(self):
+        health_cards = app.load_base_pack()["health"]
+        with patch("app.random.random", return_value=0.1):
+            healthy = app.player_card_content("health", health_cards, 30, "health.json")
+        self.assertIn("Идеальное здоровье", healthy["value"])
+
+        with patch("app.random.random", return_value=0.9), patch(
+            "app.secrets.choice", side_effect=lambda values: values[0]
+        ):
+            illness = app.player_card_content("health", health_cards, 30, "health.json")
+        self.assertNotIn("Идеальное здоровье", illness["value"])
+        self.assertIn("Степень болезни:", illness["value"])
+
     def test_body_build_randomizes_height_by_age(self):
         with patch.object(app.secrets, "randbelow", side_effect=[0, 72]):
             child_height = app.generate_height(6)
@@ -1170,7 +1304,9 @@ class BunkerAppTests(unittest.TestCase):
 
     def test_base_pack_starts_a_game(self):
         host, _ = self.register("BaseHost", "base-host@example.test")
-        self.register("BasePlayer", "base-player@example.test")
+        player, _ = self.register("BasePlayer", "base-player@example.test")
+        room_code = self.enter_room(host)
+        self.enter_room(player, room_code)
         host.emit("start_game")
         events = host.get_received()
         state = next(
