@@ -9,15 +9,19 @@
   },
   {
     "gender": "Мужчина",
-    "features": "Американец"
+    "features": "Азиат"
   },
   {
     "gender": "Мужчина",
-    "features": "Чёрный американец"
+    "features": "Индус"
   },
   {
     "gender": "Мужчина",
     "features": "Педик"
+  },
+  {
+    "gender": "Мужчина",
+    "features": "Фембой"
   },
   {
     "gender": "Мужчина",
@@ -49,11 +53,15 @@
   },
   {
     "gender": "Женщина",
-    "features": "Американка"
+    "features": "Азиатка"
+  },
+  {
+    "name": "",
+    "description": "."
   },
   {
     "gender": "Женщина",
-    "features": "Чёрная американка"
+    "features": "Американка"
   },
   {
     "gender": "Женщина",
